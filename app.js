@@ -11,6 +11,19 @@ const DEFAULT_TRACK_COUNT = 4;
 const DEFAULT_SEQ_STEPS = 4;
 const SEQ_STEP_OPTIONS = [4, 8, 16, 32];  // slots per sequencer row, one full loop each
 
+// How many loops a track can last. The Length control on each track offers
+// these, and a take runs for that many loops before it stops by itself.
+// Powers of two, like the bar count, so a long track always lines up with the
+// start of the pattern and with every shorter track: by the time the longest
+// track has played once, each shorter one has played a whole number of times.
+const LOOP_OPTIONS = [1, 2, 4, 8];
+
+// Samples two positions in a buffer may differ by and still be the same
+// place. Positions are whole samples computed from times that were rounded
+// separately, so a few samples is rounding. Two different places in a track
+// are at least one loop apart.
+const PHASE_TOLERANCE = 4;
+
 // Transport
 const LOOKAHEAD_MS = 25;         // scheduler tick
 const SCHEDULE_AHEAD = 0.1;      // seconds scheduled ahead of the clock
@@ -50,9 +63,14 @@ const EXPORT_TAIL = 1;           // seconds of reverb tail
 
 // Projects. One self-contained file: a small header, a UTF-8 JSON manifest,
 // then one 16-bit WAV per non-empty track. See DESIGN.md.
+//
+// Version 2 added how many loops each track lasts. A version 1 file, from
+// before tracks could be longer than one loop, still opens: every track in it
+// is one loop.
 const PROJECT_MAGIC = "LOUPEURP";
 const PROJECT_FORMAT = "loupeur-project";
-const PROJECT_VERSION = 1;
+const PROJECT_VERSION = 2;
+const PROJECT_VERSION_1 = 1;
 const PROJECT_MIME = "application/octet-stream";
 
 // ---------------------------------------------------------------------------
@@ -82,6 +100,12 @@ const state = {
   // channels are created in initAudio(), and a level set before the first
   // record would otherwise be lost while the slider still showed it.
   volumes: Array(DEFAULT_TRACK_COUNT).fill(1),
+  // How many loops the next take on a track lasts, chosen with the Length
+  // control before recording. Indexed by track like the volumes, and for the
+  // same reason: the control has to work before the audio graph exists. Once
+  // a track holds audio its length is fixed and lives on the channel, as
+  // ch.loops; this array follows it there so the two cannot disagree.
+  lengths: Array(DEFAULT_TRACK_COUNT).fill(1),
   micId: "",             // "" = system default input
   selected: 0,
   transport: "stopped",  // "stopped" | "running"
@@ -218,6 +242,21 @@ function createChannel(i, list = state.channels) {
     muted: false,
     muteAt: 0,        // boundary a pending mute lands on, see toggleMute
     layers: 0,
+    // How many loops the buffer spans. One unless the take was recorded with a
+    // longer Length: the buffer is then that many loops end to end, and it
+    // repeats only as a whole.
+    loops: 1,
+    // Which loop of the grid the buffer's first sample plays on in LOOP mode,
+    // counted in loops from t0, 0..loops-1. Set when the take commits and moved
+    // when the transport starts; never changed by the sequencer. A track of
+    // several loops does not start on every loop, so where it starts has to be
+    // remembered. See loopOffset.
+    phase: 0,
+    // The phase of the source that is running or queued to run. In LOOP mode
+    // it is the track's own phase. Under the sequencer a long track starts
+    // where its block says, which can be elsewhere in the track, so the source
+    // is followed separately. See sourceOffset.
+    sourcePhase: 0,
     env: null,        // cached waveform envelope
     envBuffer: null,  // buffer the envelope was computed from
   });
@@ -896,7 +935,29 @@ function nextBoundaryTime(after) {
   return state.t0 + n * L;
 }
 
+// A track of several loops has its first sample on one loop in `loops`: its
+// phase, counted from t0. Every start of the transport moves t0, so the phase
+// is counted again from the new origin before t0 changes.
+//
+// When the new origin is a loop boundary of the old grid, which is what a
+// resume is, the tracks have to sound exactly as they would have without the
+// stop. The origin has then moved a whole number of loops, and each phase
+// moves by that number. When the new origin is arbitrary, a restart from the
+// top, there is no old grid to stay true to: every track starts from its own
+// first sample, so the phases are zero.
+function rebasePhases(atTime) {
+  const Lsec = loopSamples() / ctx.sampleRate;
+  const moved = Lsec > 0 && state.t0 > 0 ? (atTime - state.t0) / Lsec : NaN;
+  const loops = Math.round(moved);
+  const onGrid = Number.isFinite(moved) && Math.abs(moved - loops) < 1e-6;
+  for (const ch of state.channels) {
+    const k = ch.loops > 0 ? ch.loops : 1;
+    ch.phase = onGrid ? (((ch.phase - loops) % k) + k) % k : 0;
+  }
+}
+
 function startTransport(atTime) {
+  rebasePhases(atTime);
   state.transport = "running";
   state.t0 = atTime;
   state.freshLoop = false;
@@ -937,23 +998,55 @@ function schedulePending() {
   for (const ch of state.channels) {
     if (!ch.buffer || ch.source) continue;
     if (ch.state !== "playing" && ch.state !== "overdubbing") continue;
-    scheduleChannel(ch, when, loopOffset(ch, when));
+    scheduleChannel(ch, when, entryOffset(ch, when));
   }
 }
 
-// Loop position, in samples, that a channel's buffer starts at when its source
-// is started at `when`. `scheduleChannel` converts it to the seconds `start()`
+// The position a channel's source starts at when it is entered at `when`.
+//
+// In LOOP mode, and for a track of one loop in either mode, it is the loop
+// position. In SEQUENCE mode a track of several loops that is entered inside
+// one of its blocks has to start where the block has it, not where the grid
+// on its own would put it: see seqSourceOffset. Entered where its row has it
+// silent, it can start anywhere; the start of its next block puts it right
+// (see seqRestartAt).
+function entryOffset(ch, when) {
+  if (state.playMode === "sequence" && ch.loops > 1 && ch.buffer) {
+    const at = seqSourceOffset(ch, when);
+    if (at !== null) return at;
+  }
+  return loopOffset(ch, when);
+}
+
+// Loop position, in samples, that a channel's buffer is at when its source
+// starts at `when`. `scheduleChannel` converts it to the seconds `start()`
 // wants; nothing else may.
 //
-// The modulo is taken against the buffer's own length, not loopSamples(). The
-// two differ by the seam in Free Mode, and the buffer length is the only length
-// the source actually loops on; a modulo against L would leave the source up to
-// `seam` samples short of the loop top.
+// The modulo is taken against the buffer's own length, not loopSamples(): the
+// buffer length is the only length the source actually loops on.
+//
+// It is also taken against the track's phase. A track of one loop begins again
+// on every loop, so its first sample is at every boundary. A track of several
+// loops begins on one loop in `loops`, and on the others it is part-way
+// through its buffer: a 2-loop track whose take began on the second loop of
+// the grid plays its first half on the odd loops and its second half on the
+// even ones. That is where each half was played, so that is where each plays.
 function loopOffset(ch, when) {
-  const L = ch.buffer ? ch.buffer.length : loopSamples();
-  if (!L) return 0;
+  return positionAt(ch, when, ch.phase);
+}
+
+// Where the source that is running, or queued to start, has the track at
+// `when`. The same measure as loopOffset taken from the source's own phase, so
+// the two can be compared to see whether the source is where it should be.
+function sourceOffset(ch, when) {
+  return positionAt(ch, when, ch.sourcePhase);
+}
+
+function positionAt(ch, when, phase) {
+  const len = ch.buffer ? ch.buffer.length : loopSamples();
+  if (!len) return 0;
   const elapsed = Math.round((when - state.t0) * ctx.sampleRate);
-  return ((elapsed % L) + L) % L;
+  return (((elapsed - phase * (len / ch.loops)) % len) + len) % len;
 }
 
 function stopTransport() {
@@ -1019,16 +1112,21 @@ function scheduleAhead() {
     // place for a whole slot.
     if (state.playMode === "sequence") {
       for (const ch of state.channels) {
-        if (ch.buffer) rampSeqGain(ch, when);
+        if (!ch.buffer) continue;
+        rampSeqGain(ch, when);
+        seqRestartAt(ch, when);
       }
     }
     if (when >= ctx.currentTime - 0.01) {
       for (const ch of state.channels) {
         if (ch.state !== "playing" && ch.state !== "overdubbing") continue;
         // A source already running loops on its own; restarting it at every
-        // boundary would cut the take and re-enter it at the wrong offset.
+        // boundary would cut the take and re-enter it at the wrong offset. A
+        // track of several loops is the one exception, and seqRestartAt above
+        // makes it: it restarts the source only where its row needs the track
+        // to start or to be somewhere else than it is.
         if (ch.source) continue;
-        scheduleChannel(ch, when, loopOffset(ch, when));
+        scheduleChannel(ch, when, entryOffset(ch, when));
       }
     }
     nextBoundaryIndex++;
@@ -1151,6 +1249,27 @@ function scheduleChannel(ch, when, offsetSamples) {
     if (ch.source === src) ch.source = null;
   };
   ch.source = src;
+  setSourcePhase(ch, when, offsetSamples || 0);
+}
+
+// Records where the source just started puts the track's first sample: the
+// loop of the grid it falls on. Every entry goes through scheduleChannel, so
+// the source's phase is always the one of the source that is running or
+// queued, whatever way it was entered: on the track's own phase, at the start
+// of a sequencer block, or part-way into one.
+//
+// This is the source's phase and not the track's. The track keeps the phase it
+// was recorded with (ch.phase), and LOOP mode puts it back there.
+function setSourcePhase(ch, when, offset) {
+  if (ch.loops <= 1) {
+    ch.sourcePhase = 0;
+    return;
+  }
+  const len = ch.buffer.length;
+  if (!(len > 0)) return;
+  const elapsed = Math.round((when - state.t0) * ctx.sampleRate);
+  const loops = Math.round((elapsed - offset) / (len / ch.loops));
+  ch.sourcePhase = ((loops % ch.loops) + ch.loops) % ch.loops;
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1295,120 @@ function seqStepAt(when) {
 // instead of wrapping to the last one.
 function seqStepIndex(when) {
   return Math.max(0, seqStepAt(when)) % state.seqSteps;
+}
+
+// Where the blocks of a row start. A track of one loop fills one slot per
+// click, as it always has. A track of `loops` loops fills `loops` slots at
+// once, one block, and plays from its first sample on the slot the block
+// starts on.
+//
+// The row stores which slots are covered and nothing more: that is all the
+// gate asks on every boundary, and it is the shape a row has always had. The
+// blocks are read back off it in one pass from the left. The leftmost covered
+// slot that no block has reached yet must start one, because a block that
+// started earlier would cover the slot before it, and that slot is empty. So
+// the reading is unambiguous, and a row of one-loop blocks reads as one block
+// per covered slot.
+//
+// A covered slot that no block can start on is skipped: a block that would run
+// past the end of the row does not exist. Rows are rebuilt from their blocks
+// whenever a row or the pattern gets shorter (setSeqSteps, applyProject), so
+// this only meets such a slot in a row that was filled by hand.
+function rowBlocks(row, loops) {
+  const steps = row.steps;
+  const out = [];
+  let s = 0;
+  while (s < steps.length) {
+    if (!steps[s] || s + loops > steps.length) {
+      s++;
+      continue;
+    }
+    out.push(s);
+    s += loops;
+  }
+  return out;
+}
+
+// The block of a row that covers slot `step`, or -1 when none does.
+function coveringBlock(row, loops, step) {
+  const blocks = rowBlocks(row, loops);
+  for (let i = 0; i < blocks.length; i++) {
+    if (step >= blocks[i] && step < blocks[i] + loops) return blocks[i];
+  }
+  return -1;
+}
+
+// The slots a list of block starts covers, in a row of `count` slots.
+function rowCoverage(blocks, loops, count) {
+  const steps = new Array(count).fill(false);
+  for (const s of blocks) {
+    for (let j = s; j < s + loops && j < count; j++) steps[j] = true;
+  }
+  return steps;
+}
+
+// Where in its buffer a track of several loops has to be at `when` for the
+// sequencer to play what its row says. The slot the transport is on has to be
+// covered by a block, and the track is as far into its buffer as that slot is
+// into the block: a block plays the track from its first sample, whichever
+// slot it starts on. Null when the track is silent at `when`.
+function seqSourceOffset(ch, when) {
+  const row = state.seqRows[ch.index];
+  if (!row || !ch.buffer || !(loopSamples() > 0)) return null;
+  const n = Math.max(0, seqStepAt(when));
+  if (!state.seqLoop && n >= state.seqSteps) return null;
+  const slot = n % state.seqSteps;
+  const start = coveringBlock(row, ch.loops, slot);
+  if (start < 0) return null;
+  // The block starts `slot - start` slots further back, in this pass of the
+  // pattern or an earlier one.
+  const blockStart = state.t0 + (n - slot + start) * (loopSamples() / ctx.sampleRate);
+  const len = ch.buffer.length;
+  const offset = Math.round((when - blockStart) * ctx.sampleRate);
+  return ((offset % len) + len) % len;
+}
+
+// Where a track of several loops has to be at `when` for what is playing to be
+// right. Under the sequencer that is where its row has it (seqSourceOffset);
+// in LOOP mode it is where the grid has it, on the track's own phase.
+function wantedOffset(ch, when) {
+  return state.playMode === "sequence" ? seqSourceOffset(ch, when) : loopOffset(ch, when);
+}
+
+// The position a track of several loops has to be at, when its source is not
+// there. Null when the two agree, and under the sequencer when the track is
+// silent at `where`: a source that is already in place must be left alone,
+// because a looping source that is restarted for no reason only risks a seam
+// where the audio is continuous.
+//
+// `where` is a time on the transport clock, and the source's position is read
+// at that time, so the answer is right for a source that is running now and
+// for one that is queued to start at `where`.
+function sourceMismatch(ch, where) {
+  if (ch.loops <= 1 || !ch.buffer) return null;
+  const want = wantedOffset(ch, where);
+  if (want === null) return null;
+  const len = ch.buffer.length;
+  const gap = Math.abs(sourceOffset(ch, where) - want) % len;
+  if (Math.min(gap, len - gap) <= PHASE_TOLERANCE) return null;
+  return want;
+}
+
+// Puts a track of several loops where it has to be at `when`, a loop boundary,
+// by starting a new source there. Under the sequencer, where the scheduler
+// calls it at every boundary, that is at its first sample where a block starts
+// and part-way into the buffer where a block started earlier.
+//
+// The gate is shut on that boundary unless the slot before is covered too.
+// When it is, the source is normally already in place: it was put there when
+// that block started, and a source started `loops` slots back is at its first
+// sample again. So a source is only replaced where it would otherwise be
+// somewhere else, and that is only where it was silent, or after the row or
+// the playback mode changed under it.
+function seqRestartAt(ch, when) {
+  const want = sourceMismatch(ch, when);
+  if (want === null) return;
+  scheduleChannel(ch, when, want);
 }
 
 // True when a channel should be heard at `when`.
@@ -1224,17 +1457,40 @@ function refreshSeqGates(when) {
   if (!ctx) return;
   const now = when === undefined ? ctx.currentTime : when;
   const next = nextBoundaryTime(now);
+  const running = state.transport === "running";
   for (const ch of state.channels) {
     if (!ch.buffer) continue;
     const g = ch.seqGain.gain;
     const here = channelAudible(ch, now) ? 1 : 0;
     g.cancelScheduledValues(now);
     g.setValueAtTime(g.value, now);
-    g.linearRampToValueAtTime(here, now + RAMP_SECONDS);
+
+    // A track of several loops can be sounding with its source somewhere in
+    // the buffer other than where it belongs. Under the sequencer that happens
+    // when the row changes under it (a slot is filled inside the block it
+    // completes) or the mode changes; in LOOP mode, when the mode changes
+    // back and the track has to return to where it was recorded. The source
+    // is moved now. The move is a jump in the audio, so the gate dips to
+    // silence around it and the jump is a short fade rather than a click.
+    // There has to be room for the dip before the next boundary; without it
+    // the move is made on that boundary instead, by the check below.
+    const swapAt = now + RAMP_SECONDS / 2;
+    const move = running && !(next > now && next < swapAt + RAMP_SECONDS)
+      ? sourceMismatch(ch, swapAt)
+      : null;
+    if (move !== null) {
+      g.linearRampToValueAtTime(0, swapAt);
+      g.setValueAtTime(0, swapAt);
+      g.linearRampToValueAtTime(here, swapAt + RAMP_SECONDS);
+      scheduleChannel(ch, swapAt, move);
+    } else {
+      g.linearRampToValueAtTime(here, now + RAMP_SECONDS);
+    }
     if (next > now) {
       const there = channelAudible(ch, next) ? 1 : 0;
       g.setValueAtTime(here, next);
       g.linearRampToValueAtTime(there, next + RAMP_SECONDS);
+      if (running) seqRestartAt(ch, next);
     }
   }
 }
@@ -1253,20 +1509,31 @@ function toggleSeqRow(i) {
 }
 
 // Changes the pattern length. Growing pads every row with empty slots; shrinking
-// truncates them permanently, which is the behaviour the control promises.
+// drops what no longer fits, permanently, which is the behaviour the control
+// promises. For a track of several loops what fits is a block: one that would
+// run past the new end is dropped whole, and the slots it covered are freed.
 function setSeqSteps(n) {
   if (!SEQ_STEP_OPTIONS.includes(n) || n === state.seqSteps) return;
   state.seqSteps = n;
-  for (const row of state.seqRows) {
+  for (let i = 0; i < state.seqRows.length; i++) {
+    const row = state.seqRows[i];
     if (!row) continue;
-    const next = new Array(n).fill(false);
-    for (let s = 0; s < Math.min(n, row.steps.length); s++) next[s] = row.steps[s];
-    row.steps = next;
+    const loops = trackLoops(i);
+    const kept = rowBlocks(row, loops).filter((s) => s + loops <= n);
+    row.steps = rowCoverage(kept, loops, n);
   }
   // The gate of the slot that is playing may have moved, and a non-looping
   // pattern may now end sooner. Re-apply now; scheduleAhead picks up the rest.
   refreshSeqGates();
   render();
+}
+
+// How many loops the track at position `i` lasts. One for a track that holds
+// no audio, and for a position that has no channel yet (a track added before
+// the audio graph exists).
+function trackLoops(i) {
+  const ch = state.channels[i];
+  return ch && ch.loops > 0 ? ch.loops : 1;
 }
 
 // Schedules one row's gate across a whole pattern. `steps` is the row's filled
@@ -1290,12 +1557,54 @@ function scheduleSeqGate(param, steps, slotSeconds) {
 // changes with the click, so it is applied now: waiting a whole pattern to hear
 // a cell you just filled reads as broken. A slot that is not playing yet is
 // picked up by the boundary scheduler when its turn comes.
+//
+// For a track of several loops the unit is the block, not the slot: a click on
+// an empty slot fills it and the `loops - 1` slots after it, and a click on
+// any slot of a block empties the whole block. A block has to fit inside the
+// row and cannot overlap another, so a click that would break either is
+// refused and says why. Nothing is left half filled.
 function toggleSeqStep(i, step) {
   const row = state.seqRows[i];
   if (!row || step < 0 || step >= state.seqSteps) return;
-  row.steps[step] = !row.steps[step];
+  const loops = trackLoops(i);
+
+  if (row.steps[step]) {
+    const start = coveringBlock(row, loops, step);
+    const from = start < 0 ? step : start;
+    for (let j = from; j < from + loops && j < row.steps.length; j++) row.steps[j] = false;
+    refreshSeqGates();
+    render();
+    return;
+  }
+
+  if (loops > state.seqSteps) {
+    showBanner(
+      `Track ${i + 1} lasts ${loopsText(loops)}, which is longer than the ` +
+        `${state.seqSteps}-slot pattern. Raise Slots to place it.`
+    );
+    return;
+  }
+  if (step + loops > state.seqSteps) {
+    showBanner(
+      `Track ${i + 1} lasts ${loopsText(loops)}, so it has to fit inside the row: ` +
+        `start it on slot ${state.seqSteps - loops + 1} or earlier.`
+    );
+    return;
+  }
+  for (let j = step; j < step + loops; j++) {
+    if (!row.steps[j]) continue;
+    showBanner(`Slot ${j + 1} is already filled by track ${i + 1}. Remove that block first.`);
+    return;
+  }
+  for (let j = step; j < step + loops; j++) row.steps[j] = true;
+
   refreshSeqGates();
   render();
+}
+
+// "1 loop" or "2 loops", for the messages that name a track's length.
+function loopsText(loops) {
+  return loops === 1 ? "1 loop" : `${loops} loops`;
 }
 
 // The playback mode. A take in progress owns the transport, so the switch waits
@@ -1322,15 +1631,20 @@ async function beginRecord(ch) {
   const ok = await ensureMic();
   if (!ok) return;
 
+  // The take lasts as many loops as the track's Length control says.
+  const loops = trackLength(ch.index);
+
   // A loop already exists: punch in at the loop top, in both modes. The take is
   // armed now and capture opens at the next loop boundary, which is also loop
   // sample 0, so what the user hears while recording is what plays back.
   if (state.loopLength) {
+    if (takeTooLong(loops)) return;
     // If the transport is stopped, t0 is stale and there is no boundary to wait
     // for: restart the loop from the top and record from there.
     if (state.transport !== "running") startTransport(ctx.currentTime + 0.05);
-    armTake(ch, nextBoundaryTime(ctx.currentTime + 0.05), state.loopLength);
+    armTake(ch, nextBoundaryTime(ctx.currentTime + 0.05), state.loopLength, loops);
   } else if (state.mode === "tempo") {
+    if (takeTooLong(loops)) return;
     // First Tempo Lock take: count in, then start the transport on beat 5.
     const beat = 60 / state.bpm;
     const countInStart = ctx.currentTime + 0.1;
@@ -1338,21 +1652,64 @@ async function beginRecord(ch) {
     const armAt = countInStart + 4 * beat;
     state.loopLength = loopSamples();
     startTransport(armAt);
-    armTake(ch, armAt, state.loopLength);
+    armTake(ch, armAt, state.loopLength, loops);
   } else {
-    // First Free Mode take: free-running, length fixed at punch-out.
+    // First Free Mode take: free-running, length fixed at punch-out. Its length
+    // is what defines the loop, so it is one loop whatever the Length control
+    // says; the control only offers one loop until a loop exists.
     armCapture(ch, ctx.currentTime + 0.05, Infinity, 0);
     ch.state = "recording";
   }
   render();
 }
 
-// Arms a take that runs exactly `length` samples from `startAt`, plus the seam
-// tail that foldSeam folds back into the head. The channel waits in ARMED until
-// the boundary arrives; see promoteArmed.
-function armTake(ch, startAt, length) {
-  const raw = length + seamSamples(length);
+// The length chosen for the next take on a track, in loops.
+function trackLength(i) {
+  const loops = state.lengths[i];
+  return LOOP_OPTIONS.includes(loops) ? loops : 1;
+}
+
+// True when a take of `loops` loops fits the limit on a take. Eight loops of a
+// long loop can run past it.
+function lengthFits(loops) {
+  if (!ctx) return true;
+  const unit = state.loopLength || loopSamples();
+  return loops * unit <= MAX_TAKE_SECONDS * ctx.sampleRate;
+}
+
+// Says why a take cannot start when its length would run past the limit.
+// Returns true when it could not.
+function takeTooLong(loops) {
+  if (lengthFits(loops)) return false;
+  showBanner(
+    `A take of ${loopsText(loops)} would be longer than the ` +
+      `${MAX_TAKE_SECONDS / 60}-minute limit. Choose a shorter length.`
+  );
+  return true;
+}
+
+// Chooses how many loops the next take on an empty track lasts. A track that
+// holds audio keeps the length it was recorded at: changing a recorded track's
+// length afterwards is not a feature, so the choice is refused there.
+function setLength(i, loops) {
+  if (!LOOP_OPTIONS.includes(loops)) return;
+  const ch = state.channels[i];
+  if (ch && (ch.buffer || ch.state !== "empty")) return;
+  if (!lengthFits(loops)) return;
+  state.lengths[i] = loops;
+  render();
+}
+
+// Arms a take that runs from `startAt` for `loops` loops of `length` samples
+// each, plus the seam tail that foldSeam folds back into the head of the
+// track. The channel waits in ARMED until the boundary arrives; see
+// promoteArmed.
+function armTake(ch, startAt, length, loops) {
+  const count = Number.isInteger(loops) && loops >= 1 ? loops : 1;
+  const full = length * count;
+  const raw = full + seamSamples(full);
   armCapture(ch, startAt, startAt + raw / ctx.sampleRate, raw);
+  pendingRecord.loops = count;
   ch.state = "armed";
   startArmTimer();
 }
@@ -1396,6 +1753,9 @@ function armCapture(ch, startTime, endTime, lengthSamples) {
     // that block lay past it.
     stopFrame: endTime === Infinity ? Infinity : Math.round(endTime * ctx.sampleRate) + shift + CAPTURE_SLACK,
     lengthSamples: lengthSamples || 0,
+    // How many loops the take lasts. armTake sets it; the first Free Mode take
+    // sets the loop's length and is one loop by definition.
+    loops: 1,
     scratch: new Float32Array(cap),
     // True only for the first Free Mode take, which defines the loop length
     // instead of matching it.
@@ -1452,7 +1812,9 @@ function finishCapture() {
     // again here.
     state.t0 = start / rate;
   } else {
-    length = state.loopLength;
+    // The take is as long as it was armed for: a whole number of loops.
+    const loops = rec.loops > 0 ? rec.loops : 1;
+    length = state.loopLength * loops;
     take = Math.min(rec.scratch.length, length + seamSamples(length));
 
     // A later Free Mode take must match the existing loop. The capture window is
@@ -1469,7 +1831,7 @@ function finishCapture() {
   }
 
   if (rec.overdub) {
-    commitOverdub(ch, rec.scratch, take);
+    commitOverdub(ch, rec.scratch, take, overdubShift(ch, rec));
     ch.state = "playing";
     // The running source still plays the pre-overdub buffer; retire it so the
     // new one, with the added layer, is entered at the current loop position.
@@ -1512,6 +1874,10 @@ function finishCapture() {
   }
   ch.buffer = buf;
   ch.layers = 1;
+  // The buffer is whole loops end to end; see loopOffset for how it is played.
+  ch.loops = rec.loops > 0 ? rec.loops : 1;
+  ch.phase = takePhase(rec, ch.loops);
+  state.lengths[ch.index] = ch.loops;
   ch.state = "playing";
 
   // Enter the take at the loop position the transport has reached, never at the
@@ -1530,9 +1896,22 @@ function finishCapture() {
   render();
 }
 
+// Which loop of the grid a take began on: the phase of the track it becomes.
+//
+// A take starts on a loop boundary. A track of one loop begins again on every
+// loop, so it makes no difference which one and the phase is zero. A track of
+// several loops has to remember: its first loop was played on the loop the
+// take began on, and plays there again every `loops` loops.
+function takePhase(rec, loops) {
+  const unit = loopSamples();
+  if (loops <= 1 || !(unit > 0)) return 0;
+  const n = Math.round((rec.startTime - state.t0) * ctx.sampleRate / unit);
+  return ((n % loops) + loops) % loops;
+}
+
 // True while a channel is capturing a take that must run its full length, so
 // there is nothing to punch out of. A later Free Mode track is fixed by the
-// first take's length; an overdub always runs a full loop.
+// first take's length; an overdub always runs through the whole track.
 function isLockedTake(ch) {
   if (!pendingRecord || pendingRecord.channel !== ch) return false;
   if (ch.state === "overdubbing") return true;
@@ -1581,10 +1960,10 @@ function punchOut(ch) {
       rec.endFrame = rec.lastFrame === null ? rec.startFrame : rec.lastFrame + 1;
       finishCapture();
     } else {
-      showBanner("This track records for the full loop length. It stops on its own.");
+      showBanner(`This track records for ${loopsText(pendingRecord.loops || 1)}. It stops on its own.`);
     }
   } else if (ch.state === "overdubbing") {
-    showBanner("The overdub runs to the end of the loop. It stops on its own.");
+    showBanner(`The overdub runs through ${loopsText(ch.loops)}. It stops on its own.`);
   }
 }
 
@@ -1617,25 +1996,46 @@ function beginOverdub(ch) {
   const startAt = nextBoundaryTime(ctx.currentTime + 0.05);
   armCapture(ch, startAt, startAt + L / ctx.sampleRate, L);
   pendingRecord.overdub = true;
+  pendingRecord.loops = ch.loops;
   ch.state = "overdubbing";
   render();
 }
 
-function commitOverdub(ch, scratch, take) {
+// Where in the track's buffer the overdub's first sample belongs, in samples.
+//
+// The layer's index 0 is the audio of the loop boundary the overdub started
+// on. A track of one loop is at its first sample on every boundary, so that is
+// index 0. A track of several loops can be part-way through its buffer on that
+// boundary, and the layer has to land where the track was: it was played over
+// what was sounding at the time. The shift is the track's position on that
+// boundary, which its phase gives.
+function overdubShift(ch, rec) {
+  const len = ch.buffer.length;
+  const L = loopSamples();
+  if (ch.loops <= 1 || !(len > 0) || !(L > 0)) return 0;
+  const n = Math.round((rec.startTime - state.t0) * ctx.sampleRate / L);
+  const loops = (((n - ch.phase) % ch.loops) + ch.loops) % ch.loops;
+  return loops * (len / ch.loops);
+}
+
+// `layerStart` is where in the buffer the layer's first sample belongs; see
+// overdubShift. Zero for a track of one loop.
+function commitOverdub(ch, scratch, take, layerStart = 0) {
   const old = ch.buffer;
   // Keep the imported track's channel count: a stereo file stays stereo, and
   // the mono overdub is summed into every channel. Collapsing to mono here
   // silently dropped the right channel of an imported mix on its first overdub.
   const buf = ctx.createBuffer(old.numberOfChannels, old.length, old.sampleRate);
-  // The take starts at scratch index 0, which is the loop boundary: the window
-  // was opened `shift` after it and the anchor is the prediction, so the layer
-  // lines up with the buffer it is added to. `take` is the loop length, not the
-  // whole window, so the slack is not folded in.
+  // The take starts at scratch index 0, which is the audio of the loop
+  // boundary: the capture window was opened a latency shift after it and the
+  // anchor is the prediction, so the layer lines up with what was sounding.
+  // `take` is the length of the track, not the whole window, so the slack is
+  // not added.
   const add = scratch.subarray(0, Math.min(take, old.length));
   for (let c = 0; c < old.numberOfChannels; c++) {
     const data = buf.getChannelData(c);
     data.set(old.getChannelData(c));
-    for (let i = 0; i < add.length; i++) data[i] += add[i];
+    for (let i = 0; i < add.length; i++) data[(i + layerStart) % old.length] += add[i];
   }
   ch.buffer = buf;
   ch.layers++;
@@ -1741,6 +2141,10 @@ function importDecodedBuffer(decoded, bpm, index = state.selected) {
   for (const b of el.mode.children) b.classList.toggle("on", b.dataset.mode === "free");
 
   state.loopLength = buf.length;
+  // An imported file is one loop, whatever its length: it is the loop.
+  ch.loops = 1;
+  ch.phase = 0;
+  state.lengths[index] = 1;
   // An imported file has no grid to wait for: the first Space should start it
   // now, not at the next multiple of its length measured from a stale t0.
   state.freshLoop = true;
@@ -1888,6 +2292,10 @@ function projectManifest() {
       volume: Number.isFinite(state.volumes[i]) ? state.volumes[i] : 1,
       muted: Boolean(ch && ch.muted),
       layers: buffer ? Math.max(1, Number(ch.layers) || 1) : 0,
+      // How many loops the track lasts. For a track with audio it is the
+      // length it was recorded at; for an empty one, the length chosen for its
+      // next take, so the choice survives a save.
+      loops: buffer ? Math.max(1, Number(ch.loops) || 1) : trackLength(i),
       audio,
     });
   }
@@ -1957,7 +2365,11 @@ function encodeProject() {
 function normalizeProjectManifest(m, payloadLength) {
   if (!isPlainObject(m)) throw new Error("This project has no manifest.");
   if (m.format !== PROJECT_FORMAT) throw new Error("This is not a Loupeur project.");
-  if (m.version !== PROJECT_VERSION) throw new Error("This project version is not supported.");
+  // Both the current format and the one before it open; they differ only in
+  // whether a track may say how many loops it lasts.
+  if (m.version !== PROJECT_VERSION && m.version !== PROJECT_VERSION_1) {
+    throw new Error("This project version is not supported.");
+  }
 
   const gui = m.gui;
   if (!isPlainObject(gui)) throw new Error("This project has no GUI state.");
@@ -1996,6 +2408,11 @@ function normalizeProjectManifest(m, payloadLength) {
     if (!Number.isFinite(layers) || layers < 0) {
       throw new Error("This project has an invalid layer count.");
     }
+    // Absent in a version 1 file, where every track is one loop.
+    const loops = t.loops === undefined || t.loops === null ? 1 : Number(t.loops);
+    if (!LOOP_OPTIONS.includes(loops)) {
+      throw new Error("This project has an invalid track length.");
+    }
 
     let audio = null;
     if (t.audio !== null && t.audio !== undefined) {
@@ -2032,6 +2449,7 @@ function normalizeProjectManifest(m, payloadLength) {
       volume: Math.max(0, Math.min(1, volume)),
       muted: Boolean(t.muted),
       layers: Math.max(0, Math.floor(layers)),
+      loops,
       audio,
     };
   });
@@ -2062,9 +2480,13 @@ function normalizeProjectManifest(m, payloadLength) {
       if (!isPlainObject(row) || !Array.isArray(row.steps)) {
         throw new Error("This project has an invalid sequencer row.");
       }
-      const steps = new Array(seqSteps).fill(false);
-      for (let s = 0; s < seqSteps; s++) steps[s] = Boolean(row.steps[s]);
-      rows[i] = { steps };
+      const filled = new Array(seqSteps).fill(false);
+      for (let s = 0; s < seqSteps; s++) filled[s] = Boolean(row.steps[s]);
+      // The row is read as blocks of the track's length, and only whole blocks
+      // are kept. A row that does not divide into them, which the app never
+      // writes, loads without the slots no block can cover.
+      const loops = tracks[i].loops;
+      rows[i] = { steps: rowCoverage(rowBlocks({ steps: filled }, loops), loops, seqSteps) };
     }
   }
 
@@ -2108,7 +2530,9 @@ function readProject(data) {
   if (version > PROJECT_VERSION) {
     throw new Error("This project was saved by a newer version of Loupeur.");
   }
-  if (version !== PROJECT_VERSION) throw new Error("This project version is not supported.");
+  if (version !== PROJECT_VERSION && version !== PROJECT_VERSION_1) {
+    throw new Error("This project version is not supported.");
+  }
 
   const manifestLength = view.getUint32(12, true);
   if (manifestLength < 2 || 16 + manifestLength > data.byteLength) {
@@ -2134,10 +2558,19 @@ function readProject(data) {
 
 // Decodes each WAV at the current AudioContext rate. decodeAudioData resamples,
 // so a project saved at 48 kHz still opens at 44.1 kHz with the same duration.
+//
+// Each track is checked on its own: it has to be as long as the number of
+// loops it says it lasts. Tracks may have different lengths, so the loop is
+// not read off the tracks; it is the manifest's, and it is what every track's
+// length is a multiple of.
 async function decodeProjectTracks(project) {
   const tracks = project.manifest.tracks;
   const decoded = new Array(tracks.length).fill(null);
-  let loopLength = 0;
+  const lf = project.manifest.loop.frames;
+  const lr = project.manifest.loop.sampleRate;
+  const hasLoop = lf > 0 && lr > 0;
+  // The loop at this context's rate.
+  const loopLength = hasLoop ? Math.round(lf * ctx.sampleRate / lr) : 0;
 
   for (let i = 0; i < tracks.length; i++) {
     const entry = tracks[i].audio;
@@ -2152,22 +2585,13 @@ async function decodeProjectTracks(project) {
     if (Math.abs(buffer.length - expected) > 2) {
       throw new Error(`Track ${i + 1} does not match its saved duration.`);
     }
-    if (!loopLength) loopLength = buffer.length;
-    else if (Math.abs(buffer.length - loopLength) > 2) {
-      throw new Error("The tracks in this project have different lengths.");
-    }
-    decoded[i] = buffer;
-  }
-
-  if (loopLength) {
-    const lf = project.manifest.loop.frames;
-    const lr = project.manifest.loop.sampleRate;
-    if (lf > 0 && lr > 0) {
-      const expected = lf * ctx.sampleRate / lr;
-      if (Math.abs(loopLength - expected) > 2) {
-        throw new Error("The project's loop length does not match its audio.");
+    if (hasLoop) {
+      const loops = tracks[i].loops;
+      if (Math.abs(buffer.length - loops * loopLength) > loops * 2) {
+        throw new Error(`Track ${i + 1} is not the ${loops === 1 ? "loop" : loops + " loops"} it was saved as.`);
       }
     }
+    decoded[i] = buffer;
   }
 
   return { decoded, loopLength };
@@ -2199,12 +2623,14 @@ function applyProject(manifest, decoded) {
   }
 
   let loopLength = 0;
-  for (const buffer of decoded) {
+  const trackLoopsSaved = manifest.tracks.map((t) => (Number(t.loops) >= 1 ? Number(t.loops) : 1));
+  for (let i = 0; i < decoded.length; i++) {
+    const buffer = decoded[i];
     if (!buffer) continue;
-    if (!loopLength) loopLength = buffer.length;
-    else if (Math.abs(buffer.length - loopLength) > 2) {
-      throw new Error("The tracks in this project have different lengths.");
-    }
+    // The loop is the length of a track divided by the number of loops it
+    // lasts. The first track with audio sets it; every other one was checked
+    // against it before anything was applied (decodeProjectTracks).
+    if (!loopLength) loopLength = Math.round(buffer.length / trackLoopsSaved[i]);
   }
 
   const nextChannels = [];
@@ -2228,9 +2654,13 @@ function applyProject(manifest, decoded) {
 
   state.trackCount = manifest.tracks.length;
   state.volumes = manifest.tracks.map((t) => t.volume);
-  state.seqRows = manifest.sequencer.rows.map((row) =>
-    row ? { steps: row.steps.slice() } : null
-  );
+  state.lengths = trackLoopsSaved.slice();
+  state.seqRows = manifest.sequencer.rows.map((row, i) => {
+    if (!row) return null;
+    // Only whole blocks of the track's length are kept; see rowBlocks.
+    const loops = trackLoopsSaved[i];
+    return { steps: rowCoverage(rowBlocks(row, loops), loops, state.seqSteps) };
+  });
   state.bpm = manifest.gui.bpm;
   state.bars = manifest.gui.bars;
   state.mode = manifest.gui.mode;
@@ -2256,6 +2686,10 @@ function applyProject(manifest, decoded) {
     ch.buffer = buffer;
     ch.state = buffer ? "playing" : "empty";
     ch.layers = buffer ? Math.max(1, track.layers) : 0;
+    // A loaded project starts from the top: every track plays from its first
+    // sample, so no phase is saved and none is set.
+    ch.loops = buffer ? trackLoopsSaved[i] : 1;
+    ch.phase = 0;
     ch.muted = Boolean(track.muted) && Boolean(buffer);
     ch.muteAt = 0;
     ch.envBuffer = null;
@@ -2404,6 +2838,8 @@ function clearChannel(ch) {
   }
   ch.buffer = null;
   ch.layers = 0;
+  ch.loops = 1;
+  ch.phase = 0;
   ch.state = "empty";
   ch.muted = false;
   ch.muteAt = 0;
@@ -2431,7 +2867,9 @@ function clearChannel(ch) {
     state.freshLoop = false;
     stopTransport();
   } else if (state.mode === "free") {
-    state.loopLength = remaining[0].buffer.length;
+    // A track that is left can last several loops, so the loop is its length
+    // divided by how many it lasts, not its length.
+    state.loopLength = remaining[0].buffer.length / trackLoops(remaining[0].index);
   }
   render();
 }
@@ -2487,10 +2925,11 @@ function playClick(when, accent, cancellable = true) {
 // ---------------------------------------------------------------------------
 
 // Renders `channels` through the export graph: per-track level, reverb send,
-// master. By default one loop plus the reverb tail, trimmed to the loop length.
-// `opts.frames` renders a longer span and `opts.gate` inserts the sequencer gate
-// in front of the level; the mix, the stems and the sequence export all come
-// through here, so a stem is exactly the track's contribution to the mix.
+// master. `opts.frames` is the length of the file; `opts.gate` inserts the
+// sequencer gate in front of the level; `opts.entries` says where each track's
+// source starts in the render and from which position of its buffer. The mix,
+// the stems and the sequence export all come through here, so a stem is
+// exactly the track's contribution to the mix.
 async function renderChannels(channels, opts = {}) {
   const rate = ctx.sampleRate;
   const frames = opts.frames || channels[0].buffer.length;
@@ -2513,30 +2952,76 @@ async function renderChannels(channels, opts = {}) {
   wet.connect(master);
 
   for (const ch of channels) {
-    const src = offline.createBufferSource();
-    src.buffer = ch.buffer;
-    // The sequence export plays one source across the whole pattern, so it has
-    // to loop; the one-loop mix and stems stop at the end of their buffer.
-    src.loop = Boolean(opts.loop);
     // The per-track level is part of the mix, so the render has to apply it: an
     // export that ignored the sliders would not be what the user hears.
     const level = offline.createGain();
     level.gain.value = state.volumes[ch.index];
+    let input = level;
     if (opts.gate) {
       const gate = offline.createGain();
       opts.gate(gate, ch);
-      src.connect(gate);
       gate.connect(level);
-    } else {
-      src.connect(level);
+      input = gate;
     }
     level.connect(dry);
     level.connect(conv);
-    src.start(0);
+
+    // One looping source per run of the track. It loops, rather than stopping
+    // at the end of the buffer, so that a run ends under the gate's fade: a
+    // source that ran out would stop dead at the last sample of the track.
+    for (const entry of opts.entries(ch)) {
+      const src = offline.createBufferSource();
+      src.buffer = ch.buffer;
+      src.loop = true;
+      src.connect(input);
+      src.start(entry.at, entry.offset);
+    }
   }
 
   const rendered = await offline.startRendering();
   return encodeWav(rendered, frames);
+}
+
+// The length of Export Mix, in samples: as long as the longest of the tracks
+// in it, so that every track plays at least once. The shorter ones repeat
+// underneath until it ends. The lengths are powers of two, so by then each one
+// has played a whole number of times.
+function mixFrames(channels) {
+  let frames = 0;
+  for (const ch of channels) {
+    if (ch.buffer && ch.buffer.length > frames) frames = ch.buffer.length;
+  }
+  return frames;
+}
+
+// How a track is played in a render that is not the sequencer's: from the
+// position it has at the top of the loop, which is where LOOP mode plays it
+// from, and looping for the whole render.
+function mixEntries(ch) {
+  return [{ at: 0, offset: loopOffset(ch, state.t0) / ctx.sampleRate }];
+}
+
+// How a track is played in the sequence export: from its first sample, on each
+// run of covered slots its row has. A run begins where a block begins (see
+// rowBlocks), and the blocks that follow it inside the run carry on from there,
+// so one source plays the whole run.
+function sequenceEntries(ch) {
+  const row = state.seqRows[ch.index];
+  const slot = loopSamples() / ctx.sampleRate;
+  const out = [];
+  const steps = row ? row.steps : [];
+  for (let s = 0; s < steps.length; s++) {
+    if (steps[s] && (s === 0 || !steps[s - 1])) out.push({ at: s * slot, offset: 0 });
+  }
+  return out;
+}
+
+// The length every stem is written at: the length of Export Mix, so the stems
+// add up to the mix. A muted track is not in the mix, so it does not lengthen
+// it; when every track is muted the longest one sets the length.
+function stemFrames() {
+  const heard = state.channels.filter((c) => c.buffer && !c.muted);
+  return mixFrames(heard.length ? heard : state.channels);
 }
 
 async function exportMix() {
@@ -2545,7 +3030,10 @@ async function exportMix() {
     showBanner("Nothing to export. Record a loop first.");
     return;
   }
-  download(await renderChannels(active), "loop-mix.wav");
+  download(
+    await renderChannels(active, { frames: mixFrames(active), entries: mixEntries }),
+    "loop-mix.wav"
+  );
 }
 
 // The tracks the sequence mix contains: a buffer, a row with at least one filled
@@ -2558,10 +3046,10 @@ function sequenceExportTracks() {
   });
 }
 
-// One pass of the sequencer pattern. Every source loops for the whole render and
-// the gate opens and closes on the slot boundaries, so the file is the same
-// arrangement the live sequencer plays. The reverb tail is rendered and trimmed
-// exactly like Export Mix.
+// One pass of the sequencer pattern. Each track plays from its first sample on
+// every run of filled slots its row has, and the gate opens and closes on the
+// slot boundaries, so the file is the same arrangement the live sequencer
+// plays. The reverb tail is rendered and trimmed exactly like Export Mix.
 async function exportSequence() {
   const active = sequenceExportTracks();
   if (!active.length) {
@@ -2577,7 +3065,7 @@ async function exportSequence() {
   const slotSeconds = L / ctx.sampleRate;
   const wav = await renderChannels(active, {
     frames,
-    loop: true,
+    entries: sequenceEntries,
     gate(gate, ch) {
       scheduleSeqGate(gate.gain, state.seqRows[ch.index].steps, slotSeconds);
     },
@@ -2604,16 +3092,23 @@ function folderPickerHint() {
 }
 
 // The fallback for a browser without the picker: the same files, one download
-// each. Same names, same numbering, so the two paths cannot drift apart.
-async function downloadStems(files) {
+// each. Same names, same numbering and same length, so the two paths cannot
+// drift apart.
+async function downloadStems(files, frames) {
   for (const file of files) {
-    download(await renderChannels([file.channel]), file.name);
+    download(
+      await renderChannels([file.channel], { frames, entries: mixEntries }),
+      file.name
+    );
   }
 }
 
 // One file per track that holds audio, written into a folder the user picks.
 // Mute is not applied: it is a performance state, and the file is the material.
-// The level, the reverb send and master are, so the stems sum to the mix.
+// The level, the reverb send and master are, so the stems sum to the mix. Every
+// file is as long as the mix (see stemFrames), with the track repeated if it is
+// shorter, so a track that lasts one loop and one that lasts four still line up
+// when the files are played together.
 async function exportStems() {
   const files = stemFiles(state.channels);
   if (!files.length) {
@@ -2622,11 +3117,12 @@ async function exportStems() {
   }
 
   const count = `${files.length} track${files.length > 1 ? "s" : ""}`;
+  const frames = stemFrames();
 
   // No picker is not a reason to refuse: a browser that cannot write to a
   // folder can still hand the user the same files through the download path.
   if (!window.showDirectoryPicker) {
-    await downloadStems(files);
+    await downloadStems(files, frames);
     showBanner(`Saved ${count} as downloads. ${folderPickerHint()}`);
     return;
   }
@@ -2641,7 +3137,7 @@ async function exportStems() {
   }
 
   for (const file of files) {
-    const wav = await renderChannels([file.channel]);
+    const wav = await renderChannels([file.channel], { frames, entries: mixEntries });
     const handle = await dir.getFileHandle(file.name, { create: true });
     const writable = await handle.createWritable();
     await writable.write(wav);
@@ -2842,6 +3338,21 @@ function drawWave(ch, canvas) {
     drawEnvelope(g, env, cssW, cssH, mid, color);
   }
 
+  // A track of several loops is drawn end to end in the same width, so it
+  // would read as one long loop. The loop points inside it are marked, one
+  // per loop it lasts.
+  if (ch.buffer && ch.loops > 1 && !(ch.state === "recording" && pendingRecord)) {
+    g.strokeStyle = "rgba(255,255,255,0.2)";
+    g.lineWidth = 1;
+    for (let j = 1; j < ch.loops; j++) {
+      const x = Math.round((j / ch.loops) * cssW) + 0.5;
+      g.beginPath();
+      g.moveTo(x, 1);
+      g.lineTo(x, cssH - 1);
+      g.stroke();
+    }
+  }
+
   // Armed: show the wait as a bar filling toward the punch-in, with the beat
   // count on top. The waveform area is otherwise empty, so the countdown is
   // the only thing telling the user when capture opens.
@@ -2863,13 +3374,12 @@ function drawWave(ch, canvas) {
     }
   }
 
-  // Playhead during playback. Measured against the buffer's own length, the
-  // same length the source loops on, so it sits where the audio actually is.
-  // A gated-off track has no playhead: it is not playing, and a moving line
-  // over a silent track would say it was.
+  // Playhead during playback. Measured from the phase of the source that is
+  // playing, against the buffer's own length (see sourceOffset), so it sits
+  // where the audio actually is. A gated-off track has no playhead: it is not
+  // playing, and a moving line over a silent track would say it was.
   if (state.transport === "running" && ch.buffer && channelAudible(ch, ctx.currentTime)) {
-    const L = ch.buffer.length / ctx.sampleRate;
-    const pos = (((ctx.currentTime - state.t0) % L) + L) % L / L;
+    const pos = sourceOffset(ch, ctx.currentTime) / ch.buffer.length;
     g.strokeStyle = "rgba(255,255,255,0.55)";
     g.lineWidth = 1;
     g.beginPath();
@@ -2945,12 +3455,20 @@ function createTrackTile(i) {
   tile.className = "track nb-card";
   tile.dataset.index = i;
   const vol = Math.round(state.volumes[i] * 100);
+  const len = trackLength(i);
   tile.innerHTML = `
       <div class="track-head">
         <span class="track-name">Track ${i + 1}</span>
         <span class="layers" data-layers="${i}">0</span>
       </div>
       <canvas class="wave" data-wave="${i}"></canvas>
+      <div class="track-len">
+        <span class="track-len-label">Length</span>
+        <div class="segmented len" role="group" aria-label="How many loops a take on track ${i + 1} lasts">
+          ${LOOP_OPTIONS.map((n) => `<button type="button" class="nb-button len-opt" data-len="${n}" data-lentrack="${i}" aria-pressed="${n === len}">${n}</button>`).join("")}
+        </div>
+        <span class="track-len-unit">loops</span>
+      </div>
       <button type="button" class="primary nb-button" data-primary="${i}">RECORD</button>
       <div class="track-vol">
         <label class="track-vol-label" for="vol-${i}">Vol</label>
@@ -3003,6 +3521,7 @@ function bindTrackEvents() {
     else if (t.dataset.clear !== undefined) onClear(Number(t.dataset.clear));
     else if (t.dataset.remove !== undefined) removeTrack(Number(t.dataset.remove));
     else if (t.dataset.seq !== undefined) toggleSeqRow(Number(t.dataset.seq));
+    else if (t.dataset.len !== undefined) setLength(Number(t.dataset.lentrack), Number(t.dataset.len));
   });
 
   el.tracks.addEventListener("input", (e) => {
@@ -3053,6 +3572,7 @@ function addTrack() {
   const i = state.trackCount;
   state.trackCount++;
   state.volumes.push(1);
+  state.lengths.push(1);
   state.seqRows.push(null);
   if (ctx) createChannel(i);
   state.selected = i;
@@ -3085,6 +3605,7 @@ function removeTrack(i) {
     for (let j = i; j < state.channels.length; j++) state.channels[j].index = j;
   }
   state.volumes.splice(i, 1);
+  state.lengths.splice(i, 1);
   state.seqRows.splice(i, 1);
   state.trackCount--;
   if (state.selected > i) state.selected--;
@@ -3158,10 +3679,11 @@ function buildSeqRows() {
   for (let i = 0; i < state.trackCount; i++) {
     const row = state.seqRows[i];
     if (!row) continue;
+    const marks = seqSlotMarks(i);
     const steps = row.steps
       .map(
         (on, s) =>
-          `<button type="button" class="seq-step${on ? " on" : ""}" data-seqrow="${i}" data-step="${s}" aria-pressed="${on}" aria-label="Track ${i + 1} slot ${s + 1}"></button>`
+          `<button type="button" class="seq-step${slotClass(marks[s])}" data-seqrow="${i}" data-step="${s}" aria-pressed="${on}" aria-label="${seqStepLabel(i, s, marks[s])}"></button>`
       )
       .join("");
     html.push(
@@ -3172,6 +3694,37 @@ function buildSeqRows() {
     );
   }
   el.seqRows.innerHTML = html.join("");
+}
+
+// For every slot of a row: whether it is covered, whether it belongs to a
+// block, and whether it is the last slot of one. Only a track of several loops
+// has blocks: its slots are drawn joined, so that it is visible they fill
+// together and go together. See the sequencer rules in style.css.
+function seqSlotMarks(i) {
+  const row = state.seqRows[i];
+  const loops = trackLoops(i);
+  const out = [];
+  for (let s = 0; s < state.seqSteps; s++) {
+    const on = Boolean(row && row.steps[s]);
+    const blk = on && loops > 1;
+    out.push({
+      on,
+      blk,
+      end: blk && (coveringBlock(row, loops, s) + loops === s + 1 || s === state.seqSteps - 1),
+    });
+  }
+  return out;
+}
+
+function slotClass(mark) {
+  return (mark.on ? " on" : "") + (mark.blk ? " blk" : "") + (mark.end ? " blk-end" : "");
+}
+
+// What a slot is, for a screen reader: which track, which slot, and for a
+// block, how many slots it fills.
+function seqStepLabel(i, s, mark) {
+  const name = `Track ${i + 1} slot ${s + 1}`;
+  return mark.blk ? `${name}, part of a block that fills ${trackLoops(i)} slots` : name;
 }
 
 let seqSignature = "";
@@ -3192,11 +3745,20 @@ function renderSequencer() {
     const rowEl = el.seqRows.querySelector(`[data-row="${i}"]`);
     if (!rowEl) continue;
     const steps = rowEl.querySelectorAll(".seq-step");
+    const marks = seqSlotMarks(i);
     for (let s = 0; s < state.seqSteps; s++) {
       const btn = steps[s];
       if (!btn) continue;
-      btn.classList.toggle("on", row.steps[s]);
-      btn.setAttribute("aria-pressed", String(row.steps[s]));
+      const mark = marks[s];
+      // The label says when a slot belongs to a block, so it changes when
+      // the slot joins one or leaves it.
+      if (btn.classList.contains("blk") !== mark.blk) {
+        btn.setAttribute("aria-label", seqStepLabel(i, s, mark));
+      }
+      btn.classList.toggle("on", mark.on);
+      btn.classList.toggle("blk", mark.blk);
+      btn.classList.toggle("blk-end", mark.end);
+      btn.setAttribute("aria-pressed", String(mark.on));
     }
   }
   el.seqHelp.textContent = seqHelpText();
@@ -3212,7 +3774,12 @@ function seqHelpText() {
   const bars = state.mode === "tempo"
     ? ` (${state.bars} bar${state.bars > 1 ? "s" : ""} each)`
     : "";
-  return `Click a slot to fill it. ${state.seqSteps} slots, each one full loop${bars}.`;
+  const text = `Click a slot to fill it. ${state.seqSteps} slots, each one full loop${bars}.`;
+  // Said only when the grid holds a track it applies to.
+  const hasLong = state.seqRows.some((row, i) => row && trackLoops(i) > 1);
+  return hasLong
+    ? `${text} A track that lasts several loops fills its slots together and plays from its start on the first of them.`
+    : text;
 }
 
 // The slot the transport is on, marked on every row. Only the change is
@@ -3293,6 +3860,27 @@ function render() {
     layers.textContent = ch.layers;
     layers.classList.toggle("show", ch.layers > 0);
 
+    // Length: a choice while the track is empty, and the length it was
+    // recorded at once it holds audio, which cannot be changed. The first
+    // Free Mode take is what sets the loop's length, so until a loop exists
+    // there it is one loop and only that is offered. A length that would run
+    // past the limit on a take is not offered either.
+    const lenRoot = tile.querySelector(".track-len");
+    if (lenRoot) {
+      const chosen = ch.buffer ? ch.loops : trackLength(i);
+      const live = !ch.buffer && ch.state === "empty" && !loadingProject;
+      const firstFree = !state.loopLength && state.mode === "free";
+      const options = lenRoot.querySelectorAll("[data-len]");
+      for (let n = 0; n < options.length; n++) {
+        const btn = options[n];
+        const loops = Number(btn.dataset.len);
+        const on = loops === chosen;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-pressed", String(on));
+        btn.disabled = !live || (firstFree && loops !== 1) || !lengthFits(loops);
+      }
+    }
+
     const seqBtn = tile.querySelector("[data-seq]");
     if (seqBtn) {
       const inSeq = Boolean(state.seqRows[i]);
@@ -3365,7 +3953,7 @@ function render() {
 
   el.modeHelp.textContent =
     state.mode === "free"
-      ? "Free Mode: the first take or an imported WAV sets the loop length. Later tracks must match it."
+      ? "Free Mode: the first take or an imported WAV sets the loop length. Later tracks last 1, 2, 4 or 8 of them."
       : `Tempo Lock: ${state.bars} bar${state.bars > 1 ? "s" : ""} at ${state.bpm} BPM. Recording snaps to the grid.`;
 
   renderSequencer();

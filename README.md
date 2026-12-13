@@ -4,6 +4,7 @@ Browser-based basic DAW for my personal use.
 
 - create loops
 - add layers
+- tracks that last 1, 2, 4 or 8 loops
 - as many tracks as you need
 - sequence layers
 - `.wav` export

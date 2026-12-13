@@ -33,6 +33,9 @@ true if any channel has a buffer, a take is live, or the transport runs. Once a
 loop exists, a second import would have to match it, so the simple rule is that
 the file starts the session.
 
+An imported file is **one loop**. It is the loop, so it cannot also be several
+of them: a track that lasts two or four loops is made by recording it.
+
 The decoded buffer's **exact** sample count becomes `state.loopLength`, and the
 app is put in Free Mode. Tempo Lock's length is derived from
 `bars × 4 × (60/BPM) × sampleRate`; routing an import through that grid would
@@ -82,13 +85,21 @@ A `.loupeur` project is a dependency-free binary container:
 
 The manifest carries the persistent GUI: BPM, bars, Free/Tempo mode, click
 settings, reverb, master, LOOP/SEQUENCE, slot count, loop-pattern, selected
-track, track count, per-track volume/mute/layers, the sequencer rows and the
-loop length. It does **not** carry the microphone, the per-device latency
-calibration, the transport position or the waveform envelopes: those belong to
-the machine or are derived.
+track, track count, per-track volume/mute/layers/length, the sequencer rows and
+the loop length. It does **not** carry the microphone, the per-device latency
+calibration, the transport position, the phase of a track or the waveform
+envelopes: those belong to the machine, are derived, or start again from the
+top on load.
 
 There is no upper bound on the track count. The file may hold as many tracks
 as it carries WAVs for.
+
+The format version is 2. It added how many loops each track lasts (`loops` on
+every track). A version 1 file, written before a track could be longer than
+one loop, still opens: it says nothing about length, so every track in it is
+one loop. A file from a newer version is refused, which is what keeps an
+older copy of the app from opening a version 2 file as though every long
+track in it were one loop.
 
 Audio is encoded with `encodeWavBytes()`, the same 16-bit PCM the exports use,
 and decoded with `decodeAudioData()`. The project is therefore playable at the
@@ -97,11 +108,17 @@ the decoder, and every track is resampled the same way. The `encoding` field is
 per track so a later version can add float or compressed payloads without
 changing the container.
 
-`readProject()` validates the header, version, manifest, track count, audio
+`readProject()` validates the header, version, manifest, audio
 offsets/lengths, sequencer arrays and every numeric range **before** decoding
 anything. `applyProject()` then builds the new channel graph before retiring the
 old one. A malformed or truncated file must leave the current session intact:
 that is the reason both steps are separated from `loadProjectFile()`'s file read.
+
+Tracks in one file may have different lengths, so the loop is never read off
+the tracks. It is the manifest's, and `decodeProjectTracks()` checks each
+track on its own: it has to be as long as the loop times the number of loops
+it says it lasts. Reading the loop off the first track would make the loop
+four times too long in a session whose first track lasts four loops.
 
 A loaded project is stopped and has `state.freshLoop = true`, so the first Space
 starts it immediately. If the manifest says Tempo Lock but the decoded loop
@@ -114,14 +131,48 @@ is running, or the other project operation is in flight. The Project buttons are
 the only writers of the `.loupeur` format; the export buttons still render the
 live mix, not the project file.
 
-## Offsets are taken against the buffer, not the grid
+## Offsets are taken against the buffer, and from the track's phase
 
-`loopOffset()` reduces modulo `ch.buffer.length`. In Free Mode the buffer is
-`L - seam` long while the grid is `L`, and the buffer length is the only length
-the source actually loops on. A modulo against `L` leaves the source up to
-`seam` samples short of the loop top, and every take enters shifted right by
-that much. The waveform playhead measures against the buffer length for the same
-reason.
+`loopOffset()` reduces modulo `ch.buffer.length`, the only length the source
+actually loops on, and it counts from the track's phase, not from `t0` alone.
+The waveform playhead measures the same way, so it sits where the audio is.
+
+A track of several loops does not start on every loop, so where its first
+sample falls has to be remembered. `ch.phase` is the loop of the grid, counted
+in loops from `t0`, that the buffer's first sample plays on. A 2-loop track
+whose take began on the second loop of the grid plays its first half on the odd
+loops and its second half on the even ones.
+
+There are two phases, because under the sequencer a long track does not play
+from where it was recorded. Its block plays it from the first sample on
+whichever slot the block starts on, so its source starts on another loop of the
+grid.
+
+- `ch.phase` is the track's own: where LOOP mode has it, which is where it was
+  recorded. `takePhase()` sets it when the take commits, and apart from
+  `rebasePhases()` nothing changes it.
+- `ch.sourcePhase` is the source's: where the source that is running or queued
+  has put the track's first sample. `scheduleChannel()` is the only writer. It
+  records the phase of every source it starts, however the offset was chosen.
+
+`sourceMismatch()` compares where the source will be with where the mode needs
+the track, and `refreshSeqGates()` moves the source wherever the two differ.
+That is what puts a long track back where it was recorded when the playback
+mode returns to LOOP. Without it a visit to the sequencer would leave two long
+tracks sitting against each other differently from how they were played, and
+nothing would put them right: Export Mix would follow.
+
+`rebasePhases()` moves every phase when the transport starts, because starting
+the transport moves `t0`:
+
+- onto a boundary of the old grid, which is what a resume is: each phase moves
+  by the number of loops the origin moved, so every track sounds as it would
+  have without the stop;
+- onto an arbitrary time, a restart from the top: every phase becomes zero, so
+  every track starts from its own first sample.
+
+A wrong phase is silent. The halves of a long track swap, and they swap again
+on every stop and resume, with nothing in the UI to say why.
 
 ## `loopOffset()` returns samples; `start()` wants seconds
 
@@ -159,12 +210,37 @@ loop of silence — the "full loop of silence after punch-out" symptom. Entering
 at the current position is what a stop/start and an overdub already do, so all
 three agree.
 
+For a track of several loops the loop position includes its phase.
+`takePhase()` sets the phase as the take commits: the loop of the grid the take
+began on, counted from `t0`. A take that began on loop 1 plays its first sample
+on loops 1, 3, 5, and is entered that way. Deriving the phase from the entry
+instead would keep whatever phase the track had before it had a buffer, which
+is always zero.
+
 ## A looping source is never re-scheduled
 
 `scheduleAhead()` skips channels that already have a source. A source with
 `loop = true` loops on its own; restarting it at every boundary cuts the take
 and re-enters it at the wrong offset. `scheduleChannel` clears `ch.source` in
 `onended`, so a source that stopped on its own is treated as pending again.
+
+The one exception is a track of several loops in SEQUENCE mode. Its block plays
+it from the first sample on whichever slot the block starts on, and a source
+that has been running since an earlier slot is somewhere else in the buffer by
+then. `seqRestartAt()` replaces the source at a loop boundary, but only where
+the row needs the track somewhere it is not: `sourceMismatch()` compares
+where the source will be at that boundary with where its block has it. Where
+the slot before the block is covered too, the source is already back at its
+first sample and is left alone, so a row that is filled end to end is one
+unbroken source.
+
+When the row or the playback mode changes while the transport is running, a
+long track's source can be somewhere the mode does not want it: inside a
+sequencer block whose start it missed, or still where a block left it after
+the return to LOOP mode. The source is moved at once rather than at the next
+boundary, or the track would play the wrong part of itself until then. That
+move is a jump in audio that is sounding, so `refreshSeqGates()` fades the gate
+down and back up around it.
 
 ## The sequencer is a gate, not a second clock
 
@@ -187,8 +263,9 @@ with the same hold-then-ramp shape as `rampChannelGain`, so a slot change is a
 10 ms fade rather than a click.
 
 The gate is re-evaluated at every loop boundary by `scheduleAhead()`, which
-already walks the boundaries for the sources. That is the whole scheduler
-change: one `rampSeqGain` per track per boundary, in SEQUENCE mode only.
+already walks the boundaries for the sources: one `rampSeqGain` per track per
+boundary, in SEQUENCE mode only, and for a track of several loops one
+`seqRestartAt` beside it.
 
 `channelAudible()` is the single place that decides what a mode means:
 
@@ -227,6 +304,28 @@ The row is a **view** of the track, not a copy of its samples. An overdub is
 heard through the row without copying again, and `clearChannel()` drops the row
 with the track. A snapshot would go stale the moment the track was overdubbed,
 and nothing in the UI would say so.
+
+A track of one loop fills one slot per click. A track of `loops` loops fills
+`loops` slots at once: one **block**, which plays the track from its first
+sample on the slot the block starts on. `toggleSeqStep()` fills the clicked slot
+and the ones after it, and empties the whole block whichever of its slots is
+clicked. A block has to fit inside the row and cannot overlap another. A click
+that would break either rule is refused with a message that says why, and
+nothing is left half filled: a half block would play part of a track and then
+stop.
+
+The row stores only which slots are covered (`row.steps`). That is all the gate
+asks on every boundary, and it is the shape a row has always had. The blocks
+are read back off it with `rowBlocks()`, in one pass from the left: the
+leftmost covered slot that no block has reached yet has to start one, because a
+block that started earlier would cover the slot before it, and that slot is
+empty. So one array serves tracks of every length.
+
+A row is rebuilt from its blocks whenever it or the pattern gets shorter
+(`setSeqSteps()`, `normalizeProjectManifest()`). A block that no longer fits is
+dropped whole, and the slots it covered are freed. A row is never left holding
+a covered slot that no block can cover: the gate would open for a slot that the
+track has no way to play.
 
 Recording is a LOOP mode action. A take recorded in SEQUENCE mode would be
 silent until it was copied to the grid, which reads as a broken take, so the
@@ -414,13 +513,57 @@ otherwise. Never draw the whole envelope stretched: in Free Mode the scratch
 buffer is the full 8-minute maximum, which shrinks the picture to a sliver at the
 left edge.
 
+## A track lasts a whole number of loops
+
+A track lasts 1, 2, 4 or 8 loops (`LOOP_OPTIONS`), chosen with the Length
+control on its tile before recording.
+
+**Powers of two, not any whole number.** By the time the longest track has
+played once, every shorter one has played a whole number of times. So Export
+Mix can be exactly that long and end cleanly for every track at once, and a
+long track always meets the start of the pattern. A 3-loop track beside a
+2-loop one would need a mix six loops long. The cost is that a form such as 12
+bars over 4-bar loops is not one track; it is three placements of a 4-bar
+track.
+
+**The length is chosen before the take, not by stopping it.** A take has always
+stopped by itself after a fixed length, and it still does: it records exactly
+the loops asked for. Stopping a take by hand would leave a partial loop at the
+end that has to be either rounded up, as silence, or dropped.
+
+The control is disabled once the track holds audio, and shows the length the
+track was recorded at. Changing a recorded track's length is not a feature: see
+the deliberate non-features below.
+
+The first Free Mode take is one loop whatever the control says, because its
+length is what defines the loop. Until a loop exists in Free Mode the control
+offers only that.
+
+`lengthFits()` keeps a length that would run past the limit on a take (eight
+minutes) from being offered or recorded. Eight loops of a long loop can run
+past it.
+
 ## One buffer per channel, replaced at the boundary
 
-A channel holds a single `AudioBuffer` of exactly `L` samples. An overdub records
+A channel holds a single `AudioBuffer` of exactly `ch.loops` loops end to end:
+one loop unless the take was recorded with a longer Length. An overdub records
 into a scratch buffer; at the next boundary the scratch is summed into a **copy**
 of the channel buffer and the copy replaces it. Buffers are never mutated while a
 source is playing them. The consequence — an overdub is audible one boundary
 after punch-out — is accepted.
+
+The seam is folded at the end of the track, not at the end of each loop inside
+it. The loops inside a track were recorded in one go and are continuous; the
+track repeats only as a whole, so the end of the track is the only loop point
+it has.
+
+An overdub covers the whole track. Its first sample belongs on the loop boundary
+the overdub started on, and a track of several loops can be part-way through its
+buffer on that boundary. `overdubShift()` gives that position, and
+`commitOverdub()` sums the layer in from there. The layer was played over what
+was sounding at the time, so it has to land where the track was. Summing it in
+from index 0 would put it a whole loop out in a track that was in its second
+half.
 
 ## State
 
@@ -428,6 +571,11 @@ after punch-out — is accepted.
 first take in either mode and dropped when the last track is cleared. In Tempo
 Lock the grid is derived from BPM and bars, but the flag still has to follow the
 buffers or the next record press arms against a loop with nothing in it.
+
+It is the length of **one** loop, and it is never read off a track's buffer,
+because a track may last several loops. In Free Mode, when tracks are cleared,
+it is the length of a remaining track divided by the number of loops that track
+lasts.
 
 `state.playMode` is the playback mode, not the recording mode: `"loop"` or
 `"sequence"`. `state.seqSteps` is the pattern length: 4, 8, 16 or 32 slots, one
@@ -437,8 +585,10 @@ indexed by track rather than kept as a list so the gate lookup is one array
 index, and so a row cannot outlive the track it belongs to.
 
 `state.trackCount` is the number of tracks, and it has no cap: "+ Add track"
-never switches off. `state.channels`, `state.volumes` and `state.seqRows` are
-parallel arrays indexed by track position.
+never switches off. `state.channels`, `state.volumes`, `state.lengths` and
+`state.seqRows` are parallel arrays indexed by track position. `state.lengths[i]`
+is how many loops the next take on track `i` lasts; once the track holds audio,
+`ch.loops` is its length and `state.lengths[i]` follows it.
 
 Each track is drawn in one of eight hues, which repeat from the ninth track on.
 The hue is set from `trackHue()` on the tile and on the sequencer row when they
@@ -452,8 +602,8 @@ both use it so they cannot disagree.
 
 ## Track indices are positions, not identities
 
-Adding a track appends to all three parallel arrays. Removing an empty track
-splices all three and rewrites `ch.index` for every channel after the gap. The
+Adding a track appends to all four parallel arrays. Removing an empty track
+splices all four and rewrites `ch.index` for every channel after the gap. The
 gate, the level, the row and the stem name are all looked up by that index, so a
 removal that skips the rewrite makes the gate read the next track's row and the
 volume slider write the next track's level.
@@ -484,14 +634,35 @@ otherwise be lost while the slider still showed it.
 `exportMix()` applies the same number through a gain node per track. An export
 that ignored the sliders would not be the mix the user hears.
 
+## Export Mix is as long as the longest track
+
+`mixFrames()` is the length of the longest of the tracks in the mix. The shorter
+tracks repeat underneath until it ends, and because the lengths are powers of
+two every track has then played a whole number of times. A long track cut off
+after one loop would lose most of what was recorded on it.
+
+`mixEntries()` starts each track where LOOP mode has it at the top of the loop,
+phase included, so the file is what LOOP mode plays from a loop boundary.
+Starting every track from its first sample instead would be a different mix
+from the one in the room whenever a long track was recorded beginning on a
+later loop of the grid.
+
+A muted track is not in the mix, so it does not lengthen the mix.
+
 ## A stem is the mix, one track at a time
 
 `renderChannels()` builds the export graph and is the only place it is built. It
-can render a longer frame count and insert a per-track sequencer gate.
-`exportMix()` hands it every unmuted track; `exportStems()` hands it one track
-at a time; `exportSequence()` hands it the tracks with filled rows and a gate
-schedule. A stem therefore carries the same per-track level, reverb send and
-master as the mix, and the stems sum to the mix when nothing is muted.
+renders the frame count it is given, and decides where each track's source
+starts and from which position of its buffer. `exportMix()` hands it every
+unmuted track; `exportStems()` hands it one track at a time; `exportSequence()`
+hands it the tracks with filled rows and a gate schedule. A stem therefore
+carries the same per-track level, reverb send and master as the mix, and the
+stems sum to the mix when nothing is muted.
+
+Every stem is also as long as the mix (`stemFrames()`), with the track repeated
+if it is shorter, so that stays true when the tracks have different lengths.
+A muted track still gets a stem, so when every track is muted the longest one
+sets the length.
 
 Mute is not applied to a stem. It is a performance state, not part of the
 material: a track that is muted right now still holds a take worth exporting,
@@ -516,12 +687,21 @@ box while the writes are in flight.
 ## The sequence export is one pass of the gate
 
 `exportSequence()` renders `state.seqSteps × L` frames, one pass of the pattern.
-Every source loops for the whole render and a gain node in front of the level
-applies the row's filled slots, using the same slot length as the live
-sequencer. The gate holds through runs and ramps only when the value changes, so
-a filled run is continuous. Mute is applied like Export Mix; stems still ignore
-it. The reverb tail is rendered and trimmed exactly like Export Mix, so the file
-ends at the pattern boundary.
+A gain node in front of the level applies the row's covered slots, using the
+same slot length as the live sequencer. The gate holds through runs and ramps
+only when the value changes, so a filled run is continuous.
+
+`sequenceEntries()` starts one source on each run of covered slots, from the
+first sample of the track. A run begins where a block begins, and the blocks
+that follow it directly carry on from there, so one source plays the whole
+run: the same rule the live sequencer follows in `seqRestartAt()`. The sources
+loop rather than run out at the end of the track, so that a run ends under the
+gate's fade. A source that ran out would stop dead on the last sample of the
+track.
+
+Mute is applied like Export Mix; stems still ignore it. The reverb tail is
+rendered and trimmed exactly like Export Mix, so the file ends at the pattern
+boundary.
 
 `Loop pattern` is a playback setting: the export always contains one pass, not a
 fixed number of repeats. A track with no row, an all-empty row, or a muted track
@@ -556,6 +736,16 @@ node disconnect, so toggling never clicks.
   manifest and 16-bit WAV payloads; adding ZIP/FLAC would mean a dependency or a
   second parser for no gain at loop-length sizes.
 - **No punch-out of a fixed-length take.** A later Free Mode track and an overdub
-  both run to the end of the loop.
+  both run to the end of the track.
 - **No looping sequence export.** `Export Sequence` renders one pass of the
   pattern. `Loop pattern` is a playback setting; the file is the arrangement.
+- **No length other than 1, 2, 4 and 8.** Powers of two keep every long track
+  aligned with the pattern and with every shorter track, and keep Export Mix as
+  long as the longest track. A whole number of any size would need a common
+  multiple for the mix and a numeric control in place of four buttons.
+- **No changing a recorded track's length.** A track lasts what it was recorded
+  at. Repeating or trimming a take afterwards would be a second way for a
+  track to come about, with its own rules for the seam, the overdub and the
+  phase. To change a length, record the track again.
+- **No importing a WAV as several loops.** An imported file is one loop: it is
+  the loop.

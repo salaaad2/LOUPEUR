@@ -612,6 +612,64 @@ input.nb-checkbox:checked::before {
   color: var(--track);
 }
 
+/* How many loops the next take on the track lasts. The same kind of buttons as
+   the header's mode switch, in the track's own hue so they read as part of the
+   tile. Once the track holds audio the control shows the length it was
+   recorded at and no longer takes a click: that length stays fully visible and
+   the others fade, so it cannot be mistaken for a choice still to be made. */
+.track-len {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.track-len-label,
+.track-len-unit {
+  font-family: var(--nb-font);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.track-len .segmented {
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+}
+
+.track-len .nb-button {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+}
+
+.track-len .nb-button.on {
+  background: var(--track);
+  color: var(--bg);
+}
+
+.track-len .nb-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+  transform: none;
+}
+
+.track-len .nb-button:disabled:hover,
+.track-len .nb-button:disabled:focus {
+  transform: none;
+  color: var(--dim);
+  box-shadow: var(--nb-shadow-sm);
+}
+
+.track-len .nb-button.on:disabled,
+.track-len .nb-button.on:disabled:hover {
+  opacity: 1;
+  color: var(--bg);
+  background: var(--track);
+}
+
 /* --------------------------------------------------------------------------
    Sequencer
    -------------------------------------------------------------------------- */
@@ -742,6 +800,28 @@ input.nb-checkbox:checked::before {
 }
 
 .seq-step.on::before { content: "X"; }
+
+/* A track that lasts several loops fills several slots at once. They stay
+   separate filled cells, and a bar along the bottom of each one runs on into
+   the next, so the slots that fill together and go together are joined. The
+   bar of the last slot of a block stops at its edge. The bar reaches 18px past
+   the slot: across the gap (8px), the next slot's border (4px) and up to where
+   its own bar starts (6px in). */
+.seq-step.blk {
+  position: relative;
+}
+
+.seq-step.blk::after {
+  content: "";
+  position: absolute;
+  bottom: 5px;
+  left: 6px;
+  right: -18px;
+  height: 3px;
+  background: var(--bg);
+}
+
+.seq-step.blk-end::after { right: 6px; }
 
 /* The slot the transport is on. A white border, because the fill is already the
    track hue and a second colour would read as a second state. */
