@@ -32,17 +32,81 @@ tests.push({
 });
 
 tests.push({
-  name: "tracks: adding stops at the maximum",
+  name: "tracks: adding never stops",
   async fn() {
     const t = load({ sampleRate: RATE });
     await boot(t);
-    while (t.state.trackCount < t.MAX_TRACKS) t.addTrack();
-    assert.strictEqual(t.state.trackCount, t.MAX_TRACKS);
-    assert.strictEqual(t.state.channels.length, t.MAX_TRACKS);
+    const addTrack = t.__document.getElementById("addTrack");
 
-    t.addTrack();
-    assert.strictEqual(t.state.trackCount, t.MAX_TRACKS);
-    assert.strictEqual(t.state.channels.length, t.MAX_TRACKS);
+    // Well past the eight tracks there used to be a cap at.
+    while (t.state.trackCount < 40) {
+      t.addTrack();
+      t.render();
+      assert.strictEqual(addTrack.disabled, false, "+ Add track switched off");
+    }
+    assert.strictEqual(t.state.trackCount, 40);
+    assert.strictEqual(t.state.channels.length, 40);
+    assert.strictEqual(t.state.volumes.length, 40);
+    assert.strictEqual(t.state.seqRows.length, 40);
+    // Every parallel array followed, and every channel knows its position.
+    assert.strictEqual(t.state.channels[39].index, 39);
+  },
+});
+
+tests.push({
+  name: "tracks: a long track list survives a project round trip",
+  async fn() {
+    const t = load({ sampleRate: RATE });
+    await boot(t);
+    while (t.state.trackCount < 12) t.addTrack();
+    t.state.channels[11].buffer = t.__ctx.createBuffer(1, LENGTH, RATE);
+    t.state.channels[11].state = "playing";
+    t.state.loopLength = LENGTH;
+
+    // Reading it back is the check: the reader used to refuse more than eight.
+    const project = t.readProject(t.encodeProjectBytes());
+    assert.strictEqual(project.manifest.tracks.length, 12);
+    assert.ok(project.manifest.tracks[11].audio, "the twelfth track lost its audio");
+  },
+});
+
+tests.push({
+  name: "tracks: the palette repeats once the tracks outnumber its colours",
+  async fn() {
+    const t = load({ sampleRate: RATE });
+    await boot(t);
+    while (t.state.trackCount < 10) t.addTrack();
+
+    assert.strictEqual(t.trackHue(0), t.trackHue(8));
+    assert.strictEqual(t.trackHue(1), t.trackHue(9));
+    assert.notStrictEqual(t.trackHue(0), t.trackHue(1));
+  },
+});
+
+tests.push({
+  name: "tracks: the arrow keys move the selection and stay inside the list",
+  async fn() {
+    const t = load({ sampleRate: RATE });
+    await boot(t);
+    while (t.state.trackCount < 12) t.addTrack();
+    t.selectTrack(0);
+
+    t.moveSelection(1);
+    t.moveSelection(1);
+    assert.strictEqual(t.state.selected, 2);
+    t.moveSelection(-1);
+    assert.strictEqual(t.state.selected, 1);
+
+    // Past either end the selection holds at the nearest track.
+    t.moveSelection(-5);
+    assert.strictEqual(t.state.selected, 0);
+    t.selectTrack(11);
+    t.moveSelection(1);
+    assert.strictEqual(t.state.selected, 11);
+
+    // A track beyond the number keys is still reachable.
+    t.selectTrack(10);
+    assert.strictEqual(t.state.selected, 10);
   },
 });
 

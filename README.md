@@ -4,6 +4,7 @@ Browser-based basic DAW for my personal use.
 
 - create loops
 - add layers
+- as many tracks as you need
 - sequence layers
 - `.wav` export
 - `.loupeur` files for project backup

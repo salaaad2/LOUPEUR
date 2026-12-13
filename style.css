@@ -403,15 +403,11 @@ input.nb-checkbox:checked::before {
 /* Each track owns a hue. It tints the tile's top bar, name and small buttons
    so the tracks are distinguishable at a glance. The transport states
    (armed / recording / playing / overdubbing) override it on the big button
-   and the waveform, so a live state always reads louder than the track hue. */
-.track[data-index="0"], .seq-row[data-index="0"] { --track: #83e28b; }
-.track[data-index="1"], .seq-row[data-index="1"] { --track: #98bfe7; }
-.track[data-index="2"], .seq-row[data-index="2"] { --track: #e6acec; }
-.track[data-index="3"], .seq-row[data-index="3"] { --track: #c0f1ed; }
-.track[data-index="4"], .seq-row[data-index="4"] { --track: #f6d365; }
-.track[data-index="5"], .seq-row[data-index="5"] { --track: #c9a7f5; }
-.track[data-index="6"], .seq-row[data-index="6"] { --track: #f4a6a6; }
-.track[data-index="7"], .seq-row[data-index="7"] { --track: #a9e5d8; }
+   and the waveform, so a live state always reads louder than the track hue.
+
+   The hue is not set here: app.js writes --track on each tile and on each
+   sequencer row when it builds them, because the number of tracks has no
+   limit and a rule per track could not cover them all. */
 
 .track::before {
   content: "";

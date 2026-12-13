@@ -4,8 +4,10 @@
 // Constants
 // ---------------------------------------------------------------------------
 
+// The number of tracks is not capped: "+ Add track" stays live for as long as
+// the machine can hold the buffers. The default is only what a session opens
+// with.
 const DEFAULT_TRACK_COUNT = 4;
-const MAX_TRACKS = 8;
 const DEFAULT_SEQ_STEPS = 4;
 const SEQ_STEP_OPTIONS = [4, 8, 16, 32];  // slots per sequencer row, one full loop each
 
@@ -1980,7 +1982,9 @@ function normalizeProjectManifest(m, payloadLength) {
   const selectedTrack = Number(gui.selectedTrack);
   if (!Number.isFinite(selectedTrack)) throw new Error("This project has an invalid selected track.");
 
-  if (!Array.isArray(m.tracks) || m.tracks.length < 1 || m.tracks.length > MAX_TRACKS) {
+  // No upper bound: the track count is not capped, so a file may hold as many
+  // tracks as it carries WAVs for.
+  if (!Array.isArray(m.tracks) || m.tracks.length < 1) {
     throw new Error("This project has an invalid track count.");
   }
 
@@ -2749,14 +2753,22 @@ const WAVE_COLORS = {
   overdubbing: "#f5a524",
 };
 
-// Must stay in step with the --track hues in style.css.
+// The palette every track is drawn in: its tile, its buttons and its sequencer
+// row. There are eight hues and they repeat from the ninth track on, so track 9
+// wears track 1's colour. This list is the only definition: the colour is set
+// on each tile and each row when it is built (see trackHue), not in a
+// stylesheet rule per track, which could not cover a list that has no end.
 const TRACK_COLORS = [
   "#83e28b", "#98bfe7", "#e6acec", "#c0f1ed",
   "#f6d365", "#c9a7f5", "#f4a6a6", "#a9e5d8",
 ];
 
+function trackHue(index) {
+  return TRACK_COLORS[index % TRACK_COLORS.length];
+}
+
 function trackColor(ch) {
-  return TRACK_COLORS[ch.index % TRACK_COLORS.length];
+  return trackHue(ch.index);
 }
 
 function drawWave(ch, canvas) {
@@ -2951,6 +2963,9 @@ function createTrackTile(i) {
         <button type="button" class="small nb-button" data-remove="${i}">REMOVE</button>
       </div>
       <button type="button" class="small nb-button seq-copy" data-seq="${i}">COPY TO SEQ</button>`;
+  // The hue lives on the tile itself, so every rule that reads --track inside
+  // it follows the track wherever it sits in the list.
+  tile.style.setProperty("--track", trackHue(i));
   return tile;
 }
 
@@ -2976,6 +2991,13 @@ function bindTrackEvents() {
 
   el.tracks.addEventListener("click", (e) => {
     const t = e.target;
+    // Clicking anywhere on a tile makes it the selected track, the one the R
+    // key records on. The number keys only reach the first eight tracks, so
+    // with no limit on the count this is how any later one is selected.
+    const tile = t.closest ? t.closest(".track") : null;
+    if (tile && tile.dataset.index !== undefined) {
+      selectTrack(Number(tile.dataset.index));
+    }
     if (t.dataset.primary !== undefined) onPrimary(Number(t.dataset.primary));
     else if (t.dataset.mute !== undefined) onMute(Number(t.dataset.mute));
     else if (t.dataset.clear !== undefined) onClear(Number(t.dataset.clear));
@@ -3028,7 +3050,6 @@ function bindClearHold() {
 // already exists; otherwise initAudio() creates every channel on the first
 // record press.
 function addTrack() {
-  if (state.trackCount >= MAX_TRACKS) return;
   const i = state.trackCount;
   state.trackCount++;
   state.volumes.push(1);
@@ -3071,6 +3092,29 @@ function removeTrack(i) {
   refreshSeqGates();
   rebuildTracks();
   render();
+}
+
+// Makes track `i` the selected one: the track the R key records on and the
+// tile drawn as active. An index past either end is held at the nearest track,
+// so a caller that no longer knows the count (a tile that was just removed)
+// cannot select nothing.
+function selectTrack(i) {
+  const next = Math.max(0, Math.min(state.trackCount - 1, Math.floor(i)));
+  if (!Number.isFinite(next)) return;
+  state.selected = next;
+  render();
+}
+
+// Moves the selection one track up or down the list. The list has no end, so
+// the number keys cannot reach every track; this can. The selected tile is
+// brought into view, or the selection would move below the fold with nothing
+// on screen to show for it.
+function moveSelection(delta) {
+  const i = Math.max(0, Math.min(state.trackCount - 1, state.selected + delta));
+  if (i === state.selected) return;
+  selectTrack(i);
+  const tile = el.tracks.children[i];
+  if (tile && tile.scrollIntoView) tile.scrollIntoView({ block: "nearest" });
 }
 
 async function onPrimary(i) {
@@ -3121,7 +3165,7 @@ function buildSeqRows() {
       )
       .join("");
     html.push(
-      `<div class="seq-row" data-row="${i}" data-index="${i}">` +
+      `<div class="seq-row" data-row="${i}" data-index="${i}" style="--track:${trackHue(i)}">` +
         `<span class="seq-name">Track ${i + 1}</span>` +
         `<div class="seq-steps">${steps}</div>` +
         `</div>`
@@ -3289,9 +3333,7 @@ function render() {
   // The stems checkbox is an action, not a mode: it is only live while there is
   // something to write and no export is already running.
   el.stems.disabled = exportingStems || loadingProject || !hasAudio;
-  if (el.addTrack) {
-    el.addTrack.disabled = loadingProject || state.trackCount >= MAX_TRACKS;
-  }
+  if (el.addTrack) el.addTrack.disabled = loadingProject;
   if (el.importWav) {
     el.importWav.disabled = !canImport();
     el.importWav.textContent = importing ? "IMPORTING…" : "Import WAV";
@@ -3507,9 +3549,13 @@ function bindControls() {
     if (e.key >= "1" && e.key <= "9") {
       const i = Number(e.key) - 1;
       if (i < state.trackCount) {
-        state.selected = i;
-        render();
+        selectTrack(i);
       }
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      // The arrows would scroll the page instead. Moving the selection is the
+      // shortcut, and it brings the selected tile into view itself.
+      e.preventDefault();
+      moveSelection(e.key === "ArrowDown" ? 1 : -1);
     } else if (e.key === "r" || e.key === "R") {
       onPrimary(state.selected);
     } else if (e.code === "Space") {

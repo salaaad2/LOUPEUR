@@ -91,7 +91,9 @@ const EXPORTS = [
   "PROJECT_MAGIC",
   "buildTracks",
   "DEFAULT_TRACK_COUNT",
-  "MAX_TRACKS",
+  "trackHue",
+  "selectTrack",
+  "moveSelection",
   "DEFAULT_SEQ_STEPS",
   "SEQ_STEP_OPTIONS",
 ];
@@ -223,7 +225,11 @@ function makeElement(tag) {
     children: [],
     dataset: {},
     attributes: {},
-    style: {},
+    // A CSS custom property set from script (--track on a tile) is stored
+    // like a real inline style; the stub only has to accept the call.
+    style: {
+      setProperty(name, value) { this[name] = value; },
+    },
     classList: {
       _set: new Set(),
       add(c) { this._set.add(c); },

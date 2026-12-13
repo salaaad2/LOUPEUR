@@ -87,6 +87,9 @@ loop length. It does **not** carry the microphone, the per-device latency
 calibration, the transport position or the waveform envelopes: those belong to
 the machine or are derived.
 
+There is no upper bound on the track count. The file may hold as many tracks
+as it carries WAVs for.
+
 Audio is encoded with `encodeWavBytes()`, the same 16-bit PCM the exports use,
 and decoded with `decodeAudioData()`. The project is therefore playable at the
 current AudioContext rate: a 48 kHz project opened at 44.1 kHz is resampled by
@@ -433,8 +436,14 @@ full loop each. `state.seqRows` is a sparse array indexed by track, holding
 indexed by track rather than kept as a list so the gate lookup is one array
 index, and so a row cannot outlive the track it belongs to.
 
-`state.trackCount` is the number of tracks. `state.channels`, `state.volumes`
-and `state.seqRows` are parallel arrays indexed by track position.
+`state.trackCount` is the number of tracks, and it has no cap: "+ Add track"
+never switches off. `state.channels`, `state.volumes` and `state.seqRows` are
+parallel arrays indexed by track position.
+
+Each track is drawn in one of eight hues, which repeat from the ninth track on.
+The hue is set from `trackHue()` on the tile and on the sequencer row when they
+are built, not in a stylesheet rule per track: a list with no end cannot have a
+rule for every member.
 
 `pendingRecord.definesLoop` is true only for the first Free Mode take, which
 defines the loop length instead of matching it. `isLockedTake()` is the single
