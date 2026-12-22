@@ -331,6 +331,37 @@ Recording is a LOOP mode action. A take recorded in SEQUENCE mode would be
 silent until it was copied to the grid, which reads as a broken take, so the
 button is disabled and `onPrimary()` refuses the `R` shortcut too.
 
+## The grid shows only the tracks in the sequence
+
+A track appears in the grid exactly when `state.seqRows[i]` exists. COPY TO SEQ
+creates the row; clearing the track drops it. Do not list tracks that are not
+in the sequence: the grid is the arrangement, not a picker, and a greyed-out
+row is a row the user cannot edit.
+
+Every visible row is a track in the sequence and is washed with its hue, even
+in empty slots. The grid is one table: `.seq-ruler` and every `.seq-row` share
+`--seq-label-w` and `--seq-cols`, and the cells share their borders. A track of
+several loops is a contiguous band: the block cells drop the border between
+them, while the last cell keeps the edge so the next block starts on a line. Do
+not go back to per-cell gaps or wrapped rows; both break the column alignment
+and the block reading.
+
+The playhead is read off the same transport clock as `seqStepIndex()`. The
+integer part selects the column to tint; the fraction positions
+`.seq-playhead` through `--pos`, so the line is sub-slot accurate. It is hidden
+when the transport is stopped and in LOOP mode. The status pill reads PLAYING
+only in SEQUENCE while the transport runs, PAUSED when SEQUENCE is stopped, and
+INACTIVE in LOOP mode; the play button still controls the global transport in
+either mode.
+
+A user pause is a **real pause**, not a hard stop. `toggleTransport()` records
+the paused transport position and loop length, and resumes by moving `t0` back
+by that position with `keepPhases` so the grid and every track continue where
+they stopped. A hard stop (mode switch, project load, pattern end, or a stop
+during a live take) clears the pause and starts on the next boundary as before.
+Do not resume a pause by waiting for the next boundary: a playhead that sits
+still for a full loop after PLAY reads as a bug.
+
 ## Capture is anchored to a predicted frame, not the first block
 
 `armCapture` stores `startFramePredicted = round(startTime × sampleRate)`, shifted

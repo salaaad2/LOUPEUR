@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Loupeur</title>
 <link rel="stylesheet" href="index.min.css">
-<link rel="stylesheet" href="style.css?v=20261213-2">
+<link rel="stylesheet" href="style.css?v=20261213-8">
 </head>
 <body>
 
@@ -83,7 +83,14 @@
 
   <section class="panel sequencer nb-card" id="sequencer">
     <div class="seq-head">
-      <h2 class="seq-title">Sequencer</h2>
+      <div class="seq-head-left">
+        <h2 class="seq-title">Sequencer</h2>
+        <span class="seq-status" id="seqStatus" data-state="inactive" role="status">
+          <span class="seq-status-dot" aria-hidden="true"></span>
+          <span id="seqStatusText">Inactive</span>
+        </span>
+        <button type="button" id="seqPlay" class="nb-button seq-play" data-state="paused" title="Play / pause (Space)" disabled>Play</button>
+      </div>
       <div class="seq-head-right">
         <label class="seq-length" for="seqLength">
           Slots
@@ -100,7 +107,13 @@
         </label>
       </div>
     </div>
-    <div class="seq-rows" id="seqRows"></div>
+    <div class="seq-grid-wrap" id="seqGridWrap" hidden>
+      <div class="seq-grid" id="seqGrid" style="--seq-cols: 4" role="group" aria-label="Sequencer pattern">
+        <div class="seq-ruler" id="seqRuler" aria-hidden="true"></div>
+        <div class="seq-rows" id="seqRows"></div>
+        <div class="seq-playhead" id="seqPlayhead" aria-hidden="true"></div>
+      </div>
+    </div>
     <p class="nb-help" id="seqHelp">Copy a track to the sequencer, then fill the slots.</p>
   </section>
 
@@ -140,6 +153,6 @@
 
 </main>
 
-<script src="app.js?v=20261213-2"></script>
+<script src="app.js?v=20261213-8"></script>
 </body>
 </html>

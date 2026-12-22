@@ -130,6 +130,8 @@ let schedulerTimer = null;
 let armTimer = null;         // promotes an armed take at its loop boundary
 let nextBoundaryIndex = 0;   // next loop index to schedule
 let nextBeatIndex = 0;       // next metronome beat to schedule, in beats from t0
+let pausedAt = null;         // ctx time of a user pause, for a true resume
+let pausedLoop = 0;          // loop length at that pause; a grid change drops it
 let pendingRecord = null;    // the take in progress, see armCapture
 let liveEnv = null;          // envelope of the take in progress, for the waveform
 let countInOscs = [];        // clicks of a count-in that has not finished yet
@@ -166,7 +168,14 @@ const el = {
   offsetOut: document.getElementById("offsetOut"),
   offsetHelp: document.getElementById("offsetHelp"),
   playMode: document.getElementById("playMode"),
+  seqGridWrap: document.getElementById("seqGridWrap"),
+  seqGrid: document.getElementById("seqGrid"),
+  seqRuler: document.getElementById("seqRuler"),
   seqRows: document.getElementById("seqRows"),
+  seqPlayhead: document.getElementById("seqPlayhead"),
+  seqPlay: document.getElementById("seqPlay"),
+  seqStatus: document.getElementById("seqStatus"),
+  seqStatusText: document.getElementById("seqStatusText"),
   seqLoop: document.getElementById("seqLoop"),
   seqLength: document.getElementById("seqLength"),
   seqHelp: document.getElementById("seqHelp"),
@@ -956,8 +965,14 @@ function rebasePhases(atTime) {
   }
 }
 
-function startTransport(atTime) {
-  rebasePhases(atTime);
+// `keepPhases` is for a real resume: the caller has already moved `atTime`
+// back by the paused position, so the track phases are still correct against
+// the new origin. A normal start re-bases them: either shifted by the whole
+// loops between the old origin and the boundary, or reset to the top.
+function startTransport(atTime, keepPhases = false) {
+  if (!keepPhases) rebasePhases(atTime);
+  pausedAt = null;
+  pausedLoop = 0;
   state.transport = "running";
   state.t0 = atTime;
   state.freshLoop = false;
@@ -1049,7 +1064,13 @@ function positionAt(ch, when, phase) {
   return (((elapsed - phase * (len / ch.loops)) % len) + len) % len;
 }
 
-function stopTransport() {
+// Stops the transport. `pause` is set only by the user's Play/Pause gesture:
+// it remembers the musical position so the next Play can continue from there
+// instead of waiting for the next loop boundary. Every other stop is a hard
+// stop and forgets the pause.
+function stopTransport(pause = false) {
+  pausedAt = pause && ctx ? ctx.currentTime : null;
+  pausedLoop = pausedAt === null ? 0 : loopSamples();
   state.transport = "stopped";
   stopScheduler();
   for (const ch of state.channels) {
@@ -3672,25 +3693,49 @@ function onClear(i) {
 // Sequencer UI
 // ---------------------------------------------------------------------------
 
-// Rebuilds the rows from state. Called only when the set of rows changes, so a
+// Rebuilds the ruler and the rows of the tracks that are in the sequence.
+// Called only when the pattern length or the set of rows changes, so a
 // per-frame render does not throw away the buttons under the pointer.
+//
+// Only a track with a sequencer row appears in the grid. COPY TO SEQ creates
+// the row; a track that has not been copied is not part of the pattern and is
+// not listed here, so every visible row is one the user can edit.
 function buildSeqRows() {
+  const ruler = [
+    `<span class="seq-ruler-corner">Track</span>`,
+    `<span class="seq-ruler-steps">`,
+  ];
+  for (let s = 0; s < state.seqSteps; s++) {
+    ruler.push(`<span class="seq-ruler-step" data-ruler-step="${s}">${s + 1}</span>`);
+  }
+  ruler.push("</span>");
+  if (el.seqRuler) el.seqRuler.innerHTML = ruler.join("");
+  if (el.seqGrid) el.seqGrid.style.setProperty("--seq-cols", String(state.seqSteps));
+
   const html = [];
   for (let i = 0; i < state.trackCount; i++) {
     const row = state.seqRows[i];
     if (!row) continue;
     const marks = seqSlotMarks(i);
-    const steps = row.steps
-      .map(
-        (on, s) =>
-          `<button type="button" class="seq-step${slotClass(marks[s])}" data-seqrow="${i}" data-step="${s}" aria-pressed="${on}" aria-label="${seqStepLabel(i, s, marks[s])}"></button>`
-      )
-      .join("");
+    const loops = trackLoops(i);
+    const steps = [];
+    for (let s = 0; s < state.seqSteps; s++) {
+      const mark = marks[s];
+      steps.push(
+        `<button type="button" class="seq-step${slotClass(mark)}" data-seqrow="${i}" data-step="${s}" aria-pressed="${mark.on}" aria-label="${seqStepLabel(i, s, mark)}"></button>`
+      );
+    }
+    const tag = loops > 1 ? `${loops}×` : "";
+    const title = seqRowTitle(i, loops);
     html.push(
-      `<div class="seq-row" data-row="${i}" data-index="${i}" style="--track:${trackHue(i)}">` +
-        `<span class="seq-name">Track ${i + 1}</span>` +
-        `<div class="seq-steps">${steps}</div>` +
-        `</div>`
+      `<div class="seq-row" data-row="${i}" style="--track:${trackHue(i)}">` +
+        `<span class="seq-name" title="${title}">` +
+          `<span class="seq-dot" aria-hidden="true"></span>` +
+          `<span class="seq-name-text">Track ${i + 1}</span>` +
+          `<span class="seq-tag">${tag}</span>` +
+        `</span>` +
+        `<div class="seq-steps">${steps.join("")}</div>` +
+      `</div>`
     );
   }
   el.seqRows.innerHTML = html.join("");
@@ -3727,8 +3772,14 @@ function seqStepLabel(i, s, mark) {
   return mark.blk ? `${name}, part of a block that fills ${trackLoops(i)} slots` : name;
 }
 
+// The row's tooltip: which track it is, and how long a multi-loop track lasts.
+function seqRowTitle(i, loops) {
+  return `Track ${i + 1} in the sequencer${loops > 1 ? `, ${loopsText(loops)} long` : ""}`;
+}
+
 let seqSignature = "";
 let seqPlayhead = -1;
+let seqTransportKey = "";
 
 function renderSequencer() {
   const sig = state.seqSteps + ":" + state.seqRows.map((r) => (r ? "1" : "0")).join("");
@@ -3744,29 +3795,37 @@ function renderSequencer() {
     if (!row) continue;
     const rowEl = el.seqRows.querySelector(`[data-row="${i}"]`);
     if (!rowEl) continue;
+    const loops = trackLoops(i);
+
+    // The tag is the loop count for a long track; a one-loop row has none.
+    const tag = rowEl.querySelector(".seq-tag");
+    if (tag) tag.textContent = loops > 1 ? `${loops}×` : "";
+    const name = rowEl.querySelector(".seq-name");
+    if (name) name.title = seqRowTitle(i, loops);
+
     const steps = rowEl.querySelectorAll(".seq-step");
     const marks = seqSlotMarks(i);
     for (let s = 0; s < state.seqSteps; s++) {
       const btn = steps[s];
       if (!btn) continue;
       const mark = marks[s];
-      // The label says when a slot belongs to a block, so it changes when
-      // the slot joins one or leaves it.
-      if (btn.classList.contains("blk") !== mark.blk) {
-        btn.setAttribute("aria-label", seqStepLabel(i, s, mark));
-      }
       btn.classList.toggle("on", mark.on);
       btn.classList.toggle("blk", mark.blk);
       btn.classList.toggle("blk-end", mark.end);
       btn.setAttribute("aria-pressed", String(mark.on));
+      btn.setAttribute("aria-label", seqStepLabel(i, s, mark));
     }
   }
+  // With no tracks in the sequence the grid is just an empty ruler. Hide it
+  // and let the help line be the whole state, as it was before the table.
+  if (el.seqGridWrap) el.seqGridWrap.hidden = !state.seqRows.some(Boolean);
   el.seqHelp.textContent = seqHelpText();
+  updateSeqPlayhead();
 }
 
 function seqHelpText() {
   if (!state.seqRows.some(Boolean)) {
-    return "Copy a track to the sequencer, then fill the slots.";
+    return "Copy a track to the sequencer, then fill its slots.";
   }
   if (state.playMode === "loop") {
     return "Inactive in LOOP mode. Switch the header to SEQUENCE to hear the grid.";
@@ -3782,30 +3841,90 @@ function seqHelpText() {
     : text;
 }
 
-// The slot the transport is on, marked on every row. Only the change is
-// written, so a per-frame call costs nothing while the slot holds.
-function updateSeqPlayhead() {
-  if (!ctx || state.playMode !== "sequence" || state.transport !== "running") {
-    if (seqPlayhead !== -1) {
-      seqPlayhead = -1;
-      markSeqPlayhead(-1);
-    }
-    return;
+// The transport state in the sequencer head. Writing it only when the state
+// changes keeps the per-frame playhead tick from touching text nodes.
+function updateSeqTransportUi() {
+  if (!el.seqStatus) return;
+  const running = state.transport === "running";
+  const inactive = state.playMode !== "sequence";
+  const canPlay = Boolean(state.loopLength) && !loadingProject;
+  const key = `${running}|${inactive}|${canPlay}`;
+  if (key === seqTransportKey) return;
+  seqTransportKey = key;
+  const status = inactive ? "inactive" : running ? "playing" : "paused";
+  const label = inactive ? "Inactive" : running ? "Playing" : "Paused";
+  el.seqStatus.dataset.state = status;
+  if (el.seqStatusText) el.seqStatusText.textContent = label;
+  if (el.seqPlay) {
+    // The button is the transport action, not the sequencer's mode: it stays a
+    // green PLAY in LOOP mode even while the status pill reads INACTIVE.
+    el.seqPlay.dataset.state = running ? "playing" : "paused";
+    el.seqPlay.textContent = running ? "Pause" : "Play";
+    el.seqPlay.setAttribute("aria-label", running ? "Pause the transport" : "Play the transport");
+    el.seqPlay.disabled = !canPlay;
   }
-  const step = seqStepIndex(ctx.currentTime);
-  if (step === seqPlayhead) return;
-  seqPlayhead = step;
-  markSeqPlayhead(step);
 }
 
+// The continuous playhead. It is driven by the same transport clock as
+// seqStepIndex, so the line and the tinted column cannot disagree: the whole
+// part picks the column, the fraction positions the line inside it. Only the
+// column change writes classes; the line itself is one custom property per
+// frame.
+function updateSeqPlayhead() {
+  updateSeqTransportUi();
+  if (!ctx || state.playMode !== "sequence" || state.transport !== "running") {
+    clearSeqPlayhead();
+    return;
+  }
+  const L = loopSamples() / ctx.sampleRate;
+  if (!(L > 0)) {
+    clearSeqPlayhead();
+    return;
+  }
+  const raw = (ctx.currentTime - state.t0) / L;
+  if (!Number.isFinite(raw) || (!state.seqLoop && raw >= state.seqSteps)) {
+    clearSeqPlayhead();
+    return;
+  }
+  const pos = Math.max(0, raw) % state.seqSteps;
+  const step = Math.floor(pos);
+  const ratio = pos / state.seqSteps;
+  if (el.seqPlayhead) {
+    el.seqPlayhead.style.setProperty("--pos", ratio.toFixed(6));
+    el.seqPlayhead.classList.add("on");
+  }
+  if (step !== seqPlayhead) {
+    seqPlayhead = step;
+    markSeqPlayhead(step);
+  }
+}
+
+function clearSeqPlayhead() {
+  if (seqPlayhead !== -1) {
+    seqPlayhead = -1;
+    markSeqPlayhead(-1);
+  }
+  if (el.seqPlayhead) {
+    el.seqPlayhead.classList.remove("on");
+    el.seqPlayhead.style.setProperty("--pos", "0");
+  }
+}
+
+// Marks the column the transport is inside, on every row in the grid and on
+// the ruler. Called only when the column changes.
 function markSeqPlayhead(step) {
   for (let i = 0; i < state.trackCount; i++) {
-    if (!state.seqRows[i]) continue;
     const rowEl = el.seqRows.querySelector(`[data-row="${i}"]`);
     if (!rowEl) continue;
     const steps = rowEl.querySelectorAll(".seq-step");
     for (let s = 0; s < steps.length; s++) {
       steps[s].classList.toggle("now", s === step);
+    }
+  }
+  if (el.seqRuler) {
+    const rulerSteps = el.seqRuler.querySelectorAll(".seq-ruler-step");
+    for (let s = 0; s < rulerSteps.length; s++) {
+      rulerSteps[s].classList.toggle("now", s === step);
     }
   }
 }
@@ -4006,6 +4125,10 @@ function bindControls() {
     render();
   });
 
+  if (el.seqPlay) {
+    el.seqPlay.addEventListener("click", () => toggleTransport());
+  }
+
   if (el.seqLength) {
     el.seqLength.addEventListener("change", () => {
       setSeqSteps(Number(el.seqLength.value));
@@ -4147,6 +4270,9 @@ function bindControls() {
     } else if (e.key === "r" || e.key === "R") {
       onPrimary(state.selected);
     } else if (e.code === "Space") {
+      // The play button activates itself from the keyboard. Toggling here too
+      // would pause and immediately resume, so let the button own its Space.
+      if (el.seqPlay && t === el.seqPlay) return;
       e.preventDefault();
       toggleTransport();
     }
@@ -4156,14 +4282,28 @@ function bindControls() {
 function toggleTransport() {
   if (!ctx) return;
   if (state.transport === "running") {
+    // A live take owns the grid; stopping under it is a hard stop, not a pause
+    // that can be resumed mid-take.
     rampMaster(0);
-    stopTransport();
+    stopTransport(!takeInProgress());
   } else if (state.loopLength) {
     rampMaster(state.master);
-    // A freshly imported file has no musical grid yet, so waiting for its next
-    // boundary could leave the user staring at a silent 38-second loop.
-    const at = state.freshLoop ? ctx.currentTime + 0.05 : nextBoundaryTime(ctx.currentTime + 0.05);
-    startTransport(at);
+    const resumable =
+      pausedAt !== null &&
+      !state.freshLoop &&
+      pausedLoop === loopSamples();
+    if (resumable) {
+      // A pause freezes the musical position. Move the origin back by that
+      // position and keep the track phases, so the grid and every track pick
+      // up exactly where they stopped, without waiting for a boundary.
+      const elapsed = Math.max(0, pausedAt - state.t0);
+      startTransport(ctx.currentTime + 0.05 - elapsed, true);
+    } else {
+      // A freshly imported file has no musical grid yet, so waiting for its
+      // next boundary could leave the user staring at a silent 38-second loop.
+      const at = state.freshLoop ? ctx.currentTime + 0.05 : nextBoundaryTime(ctx.currentTime + 0.05);
+      startTransport(at);
+    }
   }
   render();
 }

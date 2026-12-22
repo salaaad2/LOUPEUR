@@ -473,6 +473,57 @@ tests.push({
 });
 
 tests.push({
+  name: "sequencer: the grid lists only tracks that are in the sequence",
+  async fn() {
+    const t = load({ sampleRate: RATE });
+    await boot(t);
+    setup(t);
+
+    t.render();
+    const rows = t.__document.getElementById("seqRows");
+    const grid = t.__document.getElementById("seqGridWrap");
+    assert.ok(!rows.innerHTML.includes('data-row="0"'), "an uncopied track was listed");
+    assert.strictEqual(grid.hidden, true, "the empty grid was left visible");
+
+    t.toggleSeqRow(0);
+    t.render();
+    assert.ok(rows.innerHTML.includes('data-row="0"'), "the copied track is missing");
+    assert.ok(!rows.innerHTML.includes('data-row="1"'), "an uncopied track was listed");
+    assert.strictEqual(grid.hidden, false, "the grid did not appear with its first row");
+  },
+});
+
+tests.push({
+  name: "sequencer: a pause resumes from where it stopped, not the next boundary",
+  async fn() {
+    const t = load({ sampleRate: RATE });
+    await boot(t);
+    t.state.mode = "free";
+    t.state.loopLength = LENGTH;
+    t.state.transport = "running";
+    t.state.t0 = 0;
+    const ch = t.state.channels[0];
+    ch.buffer = t.__ctx.createBuffer(1, LENGTH * 2, RATE);
+    ch.loops = 2;
+    ch.phase = 1;
+    ch.state = "playing";
+
+    t.__ctx.__clock.now = 2.5;
+    t.toggleTransport();
+    assert.strictEqual(t.state.transport, "stopped");
+
+    // Wait much longer than one loop, then resume. The grid position must be
+    // frozen at the pause, not jump to the next boundary.
+    t.__ctx.__clock.now = 9;
+    t.toggleTransport();
+    assert.strictEqual(t.state.transport, "running");
+    assert.ok(Math.abs(t.state.t0 - 6.55) < 1e-9, `t0 was ${t.state.t0}`);
+    assert.strictEqual(t.seqStepIndex(9.05), 2);
+    assert.strictEqual(ch.phase, 1, "the long track's phase was rebased");
+  },
+});
+
+tests.push({
   name: "sequencer: the header badge follows the playback mode",
   async fn() {
     const t = load({ sampleRate: RATE });

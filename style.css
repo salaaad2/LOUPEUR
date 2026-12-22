@@ -674,7 +674,7 @@ input.nb-checkbox:checked::before {
    Sequencer
    -------------------------------------------------------------------------- */
 
-/* .panel is a row; the sequencer stacks its head over its rows. */
+/* .panel is a row; the sequencer stacks its head, grid and help. */
 .sequencer {
   flex-direction: column;
   gap: 14px;
@@ -685,12 +685,23 @@ input.nb-checkbox:checked::before {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  flex-wrap: wrap;
+}
+
+/* Title, transport state and play/pause sit together so the state of the
+   sequencer is readable before the pattern controls. */
+.seq-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .seq-head-right {
   display: flex;
   align-items: center;
   gap: 16px;
+  flex-wrap: wrap;
 }
 
 .seq-length {
@@ -732,66 +743,241 @@ input.nb-checkbox:checked::before {
   color: var(--dim);
 }
 
-.seq-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+/* A live status pill: green PLAYING, amber PAUSED, grey INACTIVE. The dot
+   pulses only while the sequencer is actually running. */
+.seq-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px;
+  border: 2px solid var(--line);
+  box-shadow: 3px 3px 0 var(--line);
+  background: var(--panel-2);
+  color: var(--dim);
+  font-family: var(--nb-font);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.seq-status-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  background: var(--dim);
+  border: 1px solid var(--line);
+}
+
+.seq-status[data-state="playing"] {
+  background: var(--panel-2);
+  background: color-mix(in srgb, var(--play) 22%, var(--panel-2));
+  color: var(--play);
+}
+
+.seq-status[data-state="playing"] .seq-status-dot {
+  background: var(--play);
+  animation: seq-pulse 1.4s ease-in-out infinite;
+}
+
+.seq-status[data-state="paused"] {
+  background: var(--panel-2);
+  background: color-mix(in srgb, var(--dub) 16%, var(--panel-2));
+  color: var(--dub);
+}
+
+.seq-status[data-state="paused"] .seq-status-dot { background: var(--dub); }
+
+.seq-status[data-state="inactive"] .seq-status-dot {
+  background: transparent;
+  border-color: var(--dim);
+}
+
+@keyframes seq-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seq-status[data-state="playing"] .seq-status-dot { animation: none; }
+}
+
+/* The button is the action, not the state: green PLAY when nothing is
+   running, neutral PAUSE while it runs. */
+.seq-play {
+  min-width: 72px;
+  color: var(--text);
+}
+.seq-play[data-state="paused"] { background: var(--play); color: var(--bg); }
+.seq-play[data-state="paused"]:hover,
+.seq-play[data-state="paused"]:focus { background: var(--play); color: var(--bg); }
+.seq-play:disabled,
+.seq-play:disabled:hover,
+.seq-play:disabled:focus {
+  background: var(--panel-2);
+  color: var(--dim);
 }
 
 /* The help line under the grid is a sentence, not a control caption, so it is
    not held to the 220px the control help uses. */
 .sequencer .nb-help { max-width: none; }
 
-.seq-row {
+/* One continuous table: every track is a row, every slot a shared column.
+   The label gutter is fixed; the step area is a real grid, so columns line up
+   across every row and the ruler. Cells share their borders, so there are no
+   gaps to break a long track's block apart. */
+.seq-grid-wrap {
+  overflow-x: auto;
+  /* Room for the grid's offset shadow, which the scroll box would otherwise
+     clip on the right and bottom. */
+  padding: 0 6px 6px 0;
+  scrollbar-width: thin;
+}
+
+.seq-grid {
+  --seq-label-w: 124px;
+  --seq-cell-min: 30px;
+  --seq-cell-max: 96px;
+  position: relative;
+  width: min(100%, calc(var(--seq-label-w) + var(--seq-cols) * var(--seq-cell-max)));
+  min-width: calc(var(--seq-label-w) + var(--seq-cols) * var(--seq-cell-min));
+  margin: 0 auto;
+  border: 3px solid var(--line);
+  background: #0d1424;
+  box-shadow: var(--nb-shadow-sm);
+}
+
+.seq-ruler {
+  display: grid;
+  grid-template-columns: var(--seq-label-w) minmax(0, 1fr);
+  background: #121a30;
+  border-bottom: 2px solid var(--line);
+}
+
+.seq-ruler-corner {
   display: flex;
   align-items: center;
-  gap: 14px;
-}
-
-.seq-name {
-  min-width: 84px;
+  padding: 0 10px;
+  border-right: 2px solid var(--line);
   font-family: var(--nb-font);
-  font-size: 11px;
+  font-size: 9px;
   font-weight: 900;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--track);
+  color: var(--dim);
 }
 
-.seq-steps {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
+.seq-ruler-steps {
+  display: grid;
+  grid-template-columns: repeat(var(--seq-cols), minmax(0, 1fr));
   min-width: 0;
-  gap: 8px;
 }
 
-/* One slot is one full loop. Empty is a dark cell; filled is the track hue with
-   an X, so the pattern reads at a glance. */
-.seq-step {
+.seq-ruler-step {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 46px;
-  height: 38px;
-  padding: 0;
-  border: 2px solid var(--line);
-  border-radius: 0;
-  box-shadow: 3px 3px 0 var(--line);
-  background: var(--panel-2);
-  color: var(--dim);
+  height: 26px;
+  border-right: 2px solid var(--line);
   font-family: var(--nb-font);
-  font-size: 15px;
+  font-size: 10px;
   font-weight: 900;
-  line-height: 1;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, box-shadow 0.1s, transform 0.1s;
+  font-variant-numeric: tabular-nums;
+  color: var(--dim);
 }
 
-.seq-step:hover,
-.seq-step:focus {
-  box-shadow: 1px 1px 0 var(--line);
-  transform: translate(2px, 2px);
+.seq-ruler-step:last-child { border-right: 0; }
+
+/* The column the playhead is inside is tinted, so the continuous line is
+   readable even when it sits on a light filled cell. */
+.seq-ruler-step.now {
+  background: rgba(242, 246, 255, 0.14);
+  color: var(--text);
+}
+
+.seq-rows { display: flex; flex-direction: column; }
+
+/* Every row in the grid is a track that is in the sequence, and the row is
+   washed with its hue even in the empty slots. */
+.seq-row {
+  display: grid;
+  grid-template-columns: var(--seq-label-w) minmax(0, 1fr);
+  border-bottom: 2px solid var(--line);
+  background: #0d1424;
+  background: color-mix(in srgb, var(--track) 7%, #0d1424);
+}
+
+.seq-row:last-child { border-bottom: 0; }
+
+.seq-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 0 10px;
+  border-right: 2px solid var(--line);
+  background: #16213c;
+  background: color-mix(in srgb, var(--track) 14%, #0d1424);
+  font-family: var(--nb-font);
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--track);
+  white-space: nowrap;
+}
+
+.seq-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--line);
+  background: var(--track);
+}
+
+.seq-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.seq-tag {
+  margin-left: auto;
+  flex: none;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  color: var(--track);
+  opacity: 0.85;
+}
+
+.seq-steps {
+  display: grid;
+  grid-template-columns: repeat(var(--seq-cols), minmax(0, 1fr));
+  min-width: 0;
+}
+
+/* One slot is one full loop. The cell is transparent so the row's wash shows
+   through; a filled slot paints the whole cell in the track hue. */
+.seq-step {
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-right: 2px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--dim);
+  cursor: pointer;
+  transition: background 0.1s, filter 0.1s;
+}
+
+.seq-step:last-child { border-right: 0; }
+
+.seq-step:not(.on):hover,
+.seq-step:not(.on):focus-visible {
+  background: color-mix(in srgb, var(--track) 18%, transparent);
 }
 
 .seq-step.on {
@@ -799,33 +985,66 @@ input.nb-checkbox:checked::before {
   color: var(--bg);
 }
 
-.seq-step.on::before { content: "X"; }
+.seq-step.on:hover,
+.seq-step.on:focus-visible { filter: brightness(1.08); }
 
-/* A track that lasts several loops fills several slots at once. They stay
-   separate filled cells, and a bar along the bottom of each one runs on into
-   the next, so the slots that fill together and go together are joined. The
-   bar of the last slot of a block stops at its edge. The bar reaches 18px past
-   the slot: across the gap (8px), the next slot's border (4px) and up to where
-   its own bar starts (6px in). */
-.seq-step.blk {
-  position: relative;
+/* A track of several loops fills one block: the filled cells join through the
+   shared border, and the last cell keeps the dark edge so the next block
+   starts on a line. */
+.seq-step.blk { position: relative; }
+.seq-step.blk:not(.blk-end) { border-right-color: transparent; }
+
+.seq-step:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -4px;
+  z-index: 2;
 }
 
-.seq-step.blk::after {
+/* The current column. A wash over the whole cell, under the continuous line,
+   so both the line and the cell agree on where the transport is. */
+.seq-step.now::after {
   content: "";
   position: absolute;
-  bottom: 5px;
-  left: 6px;
-  right: -18px;
-  height: 3px;
-  background: var(--bg);
+  inset: 0;
+  background: rgba(242, 246, 255, 0.12);
+  pointer-events: none;
 }
 
-.seq-step.blk-end::after { right: 6px; }
+/* The continuous playhead. app.js writes --pos as 0..1 across the pattern;
+   the label gutter is subtracted from the grid width so the line sits on the
+   step columns, not on the names. It is driven by the transport clock, so it
+   is sub-slot accurate rather than a whole-cell marker. */
+.seq-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--seq-label-w) + (100% - var(--seq-label-w)) * var(--pos, 0));
+  width: 2px;
+  background: #fff;
+  box-shadow: 0 0 0 1px var(--line);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity 0.08s;
+}
 
-/* The slot the transport is on. A white border, because the fill is already the
-   track hue and a second colour would read as a second state. */
-.seq-step.now { border-color: var(--text); }
+.seq-playhead.on {
+  opacity: 1;
+  visibility: visible;
+}
+
+.seq-playhead::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  background: #fff;
+  border: 1px solid var(--line);
+  transform: translate(-50%, -1px) rotate(45deg);
+}
 
 /* --------------------------------------------------------------------------
    Export
@@ -913,8 +1132,14 @@ kbd {
   .wrap { padding: 16px; }
   .header { margin: 16px 16px 0; padding: 14px 16px; flex-wrap: wrap; }
   .seq-head { flex-wrap: wrap; }
+  .seq-head-left,
   .seq-head-right { flex-wrap: wrap; gap: 10px; }
-  /* Four 46px slots plus the row name overflow a 320px screen. */
-  .seq-step { width: 38px; height: 34px; }
-  .seq-name { min-width: 64px; }
+  /* A narrower gutter keeps four slots on a 320px screen; wider patterns
+     scroll horizontally instead of wrapping and breaking the column grid. */
+  .seq-grid { --seq-label-w: 104px; }
+  .seq-name { padding: 0 6px; gap: 5px; font-size: 9px; }
+  .seq-tag { font-size: 8px; }
+  .seq-ruler-corner { padding: 0 6px; }
+  .seq-ruler-step { height: 22px; font-size: 9px; }
+  .seq-step { height: 38px; }
 }
